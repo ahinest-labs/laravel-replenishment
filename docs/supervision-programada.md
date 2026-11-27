@@ -35,9 +35,9 @@ Después de una parada se reserva una ocurrencia atrasada y se avanza al siguien
 
 El Scheduler confirma la reserva antes de enviar el mensaje. La ocurrencia programada es única por calendario e instante. El worker confirma el inicio, analiza fuera de la transacción y comprueba estado, token y vencimiento antes de publicar. Una entrega pendiente se puede renovar tras 15 minutos hasta un máximo de tres envíos. Cada renovación invalida el token anterior. La causa de los fallos se conserva aunque una entrega posterior tenga éxito.
 
-Una reserva de trabajo vence a los tres minutos. La recuperación conserva la auditoría. Los ejecutores de un solo paso interrumpidos quedan fallidos. El Evento 1 puede retomar un bloque pendiente con un nuevo token.
+Una reserva de trabajo vence a los tres minutos. La recuperación conserva la auditoría. Los ejecutores de un solo paso interrumpidos quedan fallidos. Los eventos de reposición y presentación pueden retomar un bloque pendiente con un nuevo token.
 
-Los eventos de presentación y vínculo de proveedor continúan en `not_implemented`. El Scheduler conserva la primera ocurrencia sin detector y omite las siguientes de esa versión hasta que exista un ejecutor.
+El evento de vínculo de proveedor continúa en `not_implemented`. El Scheduler conserva la primera ocurrencia sin detector y omite las siguientes de esa versión hasta que exista un ejecutor.
 
 ## Evento 1 · Necesidades de reposición
 
@@ -50,6 +50,12 @@ El planificador consulta inventario, reservas, pendientes y plazos con los adapt
 Cada observación distingue existencia física agotada, disponible inferior al mínimo, disponible igual o inferior al punto de pedido y compra proyectada. Se comparan decimales exactos y umbrales en la unidad verificada. Para la proyección se conserva la necesidad del motor o, cuando falta seguridad, el déficit que el motor ya proyecta sin compra. Este último puede indicar necesidad sin cuantificar una compra. Las cantidades sugeridas proceden exclusivamente del redondeo del planificador. Una señal positiva puede coexistir con otras desconocidas.
 
 El resultado y el cursor se confirman juntos. Una interrupción sólo permite repetir el producto pendiente, hasta tres entregas por paso. Los totales se publican al alcanzar el final. El historial presenta las alertas comprobadas, con «cantidad por determinar» si falta la cantidad sugerida. Se consultan aparte los diagnósticos y el conjunto completo, en páginas de diez productos. Las ejecuciones abiertas muestran conteos parciales. La evidencia original puede copiarse íntegra en JSON. El día y la zona del planificador quedan fijados al iniciar el trabajo. Si cambia el día o la zona durante una entrega, la ejecución se detiene con causa explícita y conserva los productos ya confirmados. Una ejecución anterior al ajuste que ya había comenzado sin fijar el día requiere una nueva solicitud. Un producto especialmente lento aún puede agotar el tiempo del worker. No se generan propuestas, correos ni escrituras ERP.
+
+## Evento 2 · Productos vinculados sin presentación válida
+
+`missing_presentation` revisa la configuración comercial propia. Elija todos los proveedores vinculados o agregue varios mediante el buscador. La selección específica permite buscar códigos y marcarlos entre páginas, incluidos los que todavía carecen de presentación. Este evento sólo necesita el alcance y el calendario habituales.
+
+Cada entrega examina un producto con vínculos activos dentro del límite de vínculos fijado al iniciar. La última revisión por unidad determina la vigencia. La regla de compra del paquete decide si existe una única presentación válida. Una incidencia en cualquier proveedor sitúa el producto en **Sin presentación válida**. El informe conserva las revisiones observadas, los valores originales, las unidades y los motivos por proveedor. **Todos los productos** incluye también los configurados correctamente. El detalle permite copiar la evidencia en JSON. Las descripciones se consultan por página al visualizar el informe y pueden haber cambiado desde la ejecución.
 
 ## Entrega 7.4.2-A
 

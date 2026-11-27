@@ -59,14 +59,54 @@ final class SupplierPresentation extends ReplenishmentModel
      */
     public function scopeCurrentCommercial($query): void
     {
+        $query->latestCommercialRevision()->where('active', true)->whereHas('purchaseUnit', fn ($unit) => $unit->where('active', true));
+    }
+
+    /** Selecciona la última revisión por vínculo y unidad, incluso si ha sido desactivada.
+     * @param \Illuminate\Database\Eloquent\Builder $query Consulta de presentaciones.
+     * @return void */
+    public function scopeLatestCommercialRevision($query): void
+    {
         $table = $this->getTable();
-        $query->where('active', true)->whereHas('purchaseUnit', fn ($unit) => $unit->where('active', true))
-            ->whereNotExists(function ($newer) use ($table) {
-                $newer->selectRaw('1')->from($table.' as newer')
-                    ->whereColumn('newer.product_supplier_id', $table.'.product_supplier_id')
-                    ->whereColumn('newer.purchase_unit_id', $table.'.purchase_unit_id')
-                    ->whereColumn('newer.revision', '>', $table.'.revision');
-            });
+        $query->whereNotExists(function ($newer) use ($table) {
+            $newer->selectRaw('1')->from($table.' as newer')
+                ->whereColumn('newer.product_supplier_id', $table.'.product_supplier_id')
+                ->whereColumn('newer.purchase_unit_id', $table.'.purchase_unit_id')
+                ->whereColumn('newer.revision', '>', $table.'.revision');
+        });
+    }
+
+    /** Explica los defectos de una revisión y sus parámetros sin corregir valores históricos.
+     * @return string[] Motivos comerciales; una lista vacía indica integridad de la revisión observada. */
+    public function purchaseIssues(): array
+    {
+        $issues = [];
+        if (!$this->active) {
+            $issues[] = 'presentation_inactive';
+        }
+        if ($this->revision < 1) {
+            $issues[] = 'invalid_revision';
+        }
+        $unit = $this->purchaseUnit;
+        if (!$unit) {
+            $issues[] = 'unit_missing';
+        } elseif (!$unit->active) {
+            $issues[] = 'unit_inactive';
+        } elseif (trim((string)$unit->code) === '' || trim((string)$unit->name) === '') {
+            $issues[] = 'unit_invalid';
+        }
+        foreach (['base_units_per_package' => 'invalid_factor', 'minimum_packages' => 'invalid_minimum', 'package_multiple' => 'invalid_multiple'] as $field => $reason) {
+            try {
+                $value = $this->{$field};
+                if ($value !== null && ExactDecimal::compare($value, 0) >= ($field === 'minimum_packages' ? 0 : 1)) {
+                    continue;
+                }
+            } catch (\InvalidArgumentException $error) {
+                // Una cantidad histórica ilegible se informa junto con el campo afectado.
+            }
+            $issues[] = $reason;
+        }
+        return $issues;
     }
 
     /**

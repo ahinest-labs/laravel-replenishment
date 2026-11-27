@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Asisnet\Replenishment\Supervision;
 
-use Asisnet\Replenishment\Models\{ScheduleVersion,SupervisionSchedule};
+use Asisnet\Replenishment\Models\{ProductSupplier,ScheduleVersion,SupervisionSchedule};
 use Asisnet\Replenishment\Services\PersistenceConnection;
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Validation\Factory;
@@ -83,6 +83,17 @@ final class ScheduleManager
         }
         if ($config['event_type'] === 'replenishment_needed') {
             $config['suppliers'] = [$this->commercial->validate($config)];
+        }
+        if ($config['event_type'] === 'missing_presentation') {
+            $links = ProductSupplier::activeForSuppliers($config['suppliers']);
+            if ($config['suppliers'] && array_diff($config['suppliers'], (clone $links)->distinct()->pluck('supplier_id')->all())) {
+                throw new InvalidArgumentException('Seleccione proveedores con vínculos activos.');
+            }
+            foreach (array_chunk($config['products'], 300) as $codes) {
+                if (array_diff($codes, (clone $links)->whereIn('product_id', $codes)->distinct()->pluck('product_id')->all())) {
+                    throw new InvalidArgumentException('La selección contiene productos sin vínculos activos en este ámbito.');
+                }
+            }
         }
         if ($config['starts_on'] && $config['ends_on'] && $config['starts_on'] > $config['ends_on']) {
             throw new InvalidArgumentException('El vencimiento debe ser igual o posterior al inicio.');

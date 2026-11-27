@@ -64,6 +64,15 @@ final class ProductSupplier extends ReplenishmentModel
         return $this->presentations()->currentCommercial();
     }
 
+    /** Filtra vinculaciones activas de los proveedores elegidos; sin filtro abarca todo el catálogo.
+     * @param \Illuminate\Database\Eloquent\Builder $query Consulta propia. @param array $suppliers Códigos exactos.
+     * @return \Illuminate\Database\Eloquent\Builder Consulta independiente de las presentaciones. */
+    public function scopeActiveForSuppliers(\Illuminate\Database\Eloquent\Builder $query, array $suppliers): \Illuminate\Database\Eloquent\Builder
+    {
+        $query->where('active', true);
+        return $suppliers ? $query->whereIn('supplier_id', $suppliers) : $query;
+    }
+
     /** Preselecciona los vínculos con una sola revisión vigente antes de verificar sus parámetros.
      * @param \Illuminate\Database\Eloquent\Builder $query Consulta de relaciones.
      * @return \Illuminate\Database\Eloquent\Builder Candidatos con su unidad comercial. */
@@ -83,21 +92,7 @@ final class ProductSupplier extends ReplenishmentModel
             return null;
         }
         $presentation = $current->first();
-        $unit = $presentation->purchaseUnit;
-        if (!$unit?->active || trim((string) $unit->code) === '' || trim((string) $unit->name) === '' || $presentation->revision < 1) {
-            return null;
-        }
-        try {
-            foreach (['base_units_per_package', 'minimum_packages', 'package_multiple'] as $field) {
-                $value = $presentation->{$field};
-                if ($value === null || \Asisnet\Replenishment\Casts\ExactDecimal::compare($value, 0) < ($field === 'minimum_packages' ? 0 : 1)) {
-                    return null;
-                }
-            }
-        } catch (\InvalidArgumentException $error) {
-            return null;
-        }
-        return (int) $presentation->id;
+        return $presentation->purchaseIssues() === [] ? (int)$presentation->id : null;
     }
 
     /**

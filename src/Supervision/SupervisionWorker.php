@@ -134,7 +134,7 @@ final class SupervisionWorker
                 $failure = $changed->getMessage();
             }
         }
-        $next = $this->own->transaction(function () use ($claimed, $progress, $preparing, $item, $failure, $start) {
+        $next = $this->own->transaction(function () use ($claimed, $config, $progress, $preparing, $item, $failure, $start) {
             $run = SupervisionRun::lockForUpdate()->findOrFail($claimed->id);
             $now = CarbonImmutable::now()->timestamp;
             if ($run->status !== 'running' || $run->token !== $claimed->token || $run->lease_until <= $now) {
@@ -155,7 +155,9 @@ final class SupervisionWorker
                 $counts = SupervisionProduct::where('run_id', $run->id)->groupBy('classification')
                     ->selectRaw('classification, COUNT(*) AS total')->pluck('total', 'classification');
                 $totals = [];
-                foreach (['needed','not_needed','insufficient_data'] as $key) {
+                $categories = $config['event_type'] === 'missing_presentation'
+                    ? ['missing_presentation', 'configured'] : ['needed','not_needed','insufficient_data'];
+                foreach ($categories as $key) {
                     $totals[$key] = (int)($counts[$key] ?? 0);
                 }
                 if (isset($counts['excluded'])) {

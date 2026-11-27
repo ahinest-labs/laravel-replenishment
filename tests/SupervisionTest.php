@@ -78,7 +78,7 @@ final class SupervisionTest extends TestCase
     private function config(): array
     {
         return ['name' => 'Mañana','frequency' => 'daily','time' => '08:00','scope' => 'selected','products' => ['0001','A-2'],
-            'event_type' => 'missing_presentation','recipients' => ['uno@example.test','dos@example.test']];
+            'event_type' => 'missing_supplier_link','recipients' => ['uno@example.test','dos@example.test']];
     }
 
     /**
@@ -122,7 +122,7 @@ final class SupervisionTest extends TestCase
                 return ['counts' => ['prueba' => 1],'results' => ['nombre' => $configuration['name']]];
             }
         };
-        app(ExecutorRegistry::class)->register('missing_presentation', $executor);
+        app(ExecutorRegistry::class)->register('missing_supplier_link', $executor);
         return $executor;
     }
 
@@ -691,6 +691,105 @@ final class SupervisionTest extends TestCase
         self::assertTrue(\Brick\Math\BigDecimal::of($evidence['required_base_units'])->isZero());
         self::assertTrue($manual['assumptions']['assume_no_incoming']);
         self::assertSame('not_needed', $item['classification']);
+    }
+
+    /** Comprueba las causas específicas en los datos propios, incluso ante valores históricos dañados. @return void */
+    public function testMissingPresentationReasons(): void
+    {
+        $unit = \Asisnet\Replenishment\Models\PurchaseUnit::create(['code'=>'CJ', 'name'=>'Caja']);
+        $other = \Asisnet\Replenishment\Models\PurchaseUnit::create(['code'=>'PQ', 'name'=>'Paquete']);
+        $inactive = \Asisnet\Replenishment\Models\PurchaseUnit::create(['code'=>'IN', 'name'=>'Inactiva', 'active'=>false]);
+        $expected = ['A'=>['no_presentation'], 'B'=>['presentation_inactive'], 'C'=>['ambiguous_presentations'],
+            'D'=>['invalid_factor','invalid_minimum','invalid_multiple'], 'E'=>['unit_inactive'], 'F'=>['unit_missing'], 'G'=>[]];
+        foreach ($expected as $code => $reasons) {
+            $link = ProductSupplier::create(['product_id'=>$code, 'supplier_id'=>'S']);
+            if ($code === 'A') {
+                continue;
+            }
+            $values = ['product_supplier_id'=>$link->id, 'purchase_unit_id'=>$code === 'E' ? $inactive->id : $unit->id,
+                'base_units_per_package'=>'1', 'minimum_packages'=>'0', 'package_multiple'=>'1'];
+            $presentation = \Asisnet\Replenishment\Models\SupplierPresentation::create($values);
+            if ($code === 'B') {
+                \Asisnet\Replenishment\Models\SupplierPresentation::create($values + ['revision'=>2, 'active'=>false]);
+            } elseif ($code === 'C') {
+                \Asisnet\Replenishment\Models\SupplierPresentation::create(array_replace($values, ['purchase_unit_id'=>$other->id]));
+            } elseif ($code === 'G') {
+                \Asisnet\Replenishment\Models\SupplierPresentation::create(array_replace($values, ['purchase_unit_id'=>$other->id, 'active'=>false]));
+            } elseif ($code === 'D') {
+                $presentation->newQuery()->whereKey($presentation->id)->update(['base_units_per_package'=>'ilegible', 'minimum_packages'=>'-1', 'package_multiple'=>'0']);
+            } elseif ($code === 'F') {
+                $schema = $presentation->getConnection()->getSchemaBuilder();
+                $schema->withoutForeignKeyConstraints(fn () => $presentation->newQuery()->whereKey($presentation->id)->update(['purchase_unit_id'=>999]));
+            }
+        }
+        ProductSupplier::create(['product_id'=>'OCULTO', 'supplier_id'=>'S', 'active'=>false]);
+        $detector = app(ExecutorRegistry::class)->get('missing_presentation');
+        $config = ['scope'=>'all', 'suppliers'=>[]];
+        $cursor = $detector->prepare($config);
+        $next = fn ($cursor) => $detector->next($config, $cursor, 'gestor', CarbonImmutable::now(), fn () => self::fail('Preparación de ventas inesperada.'));
+        $own = app('db')->connection('own');
+        $own->enableQueryLog();
+        foreach ($expected as $code => $reasons) {
+            $own->flushQueryLog();
+            $item = $next($cursor);
+            self::assertLessThanOrEqual(4, count($own->getQueryLog()));
+            self::assertSame($code, $item['product_id']);
+            self::assertSame($reasons, $item['evidence']['links'][0]['reasons']);
+            self::assertSame($reasons ? 'missing_presentation' : 'configured', $item['classification']);
+            if ($code === 'B') {
+                self::assertSame([2], array_column($item['evidence']['links'][0]['presentations'], 'revision'));
+            }
+            $cursor['after'] = $code;
+        }
+        self::assertNull($next($cursor));
+    }
+
+    /** Recupera una entrega perdida y consolida una observación por producto con sus proveedores. @return void */
+    public function testMissingPresentationRecoveryAndCounts(): void
+    {
+        $unit = \Asisnet\Replenishment\Models\PurchaseUnit::create(['code'=>'CJ', 'name'=>'Caja']);
+        foreach ([['A','S'], ['A','T'], ['A','U'], ['A','FUERA'], ['B','T'], ['C','T']] as [$code,$supplier]) {
+            $link = ProductSupplier::create(['product_id'=>$code, 'supplier_id'=>$supplier]);
+            if ($code === 'B' || $supplier === 'U') {
+                \Asisnet\Replenishment\Models\SupplierPresentation::create(['product_supplier_id'=>$link->id,'purchase_unit_id'=>$unit->id,
+                    'base_units_per_package'=>'1','minimum_packages'=>'0','package_multiple'=>'1']);
+            }
+        }
+        $manager = app(ScheduleManager::class);
+        $config = array_replace($this->config(), ['event_type'=>'missing_presentation','products'=>['A','B'],'suppliers'=>['S','T','U']]);
+        $schedule = $manager->save($config, 'autor');
+        $schedule = $manager->transition($schedule->id, 1, 'active', 'autor');
+        $dispatcher = app(SupervisionDispatcher::class);
+        CarbonImmutable::setTestNow('2026-11-26 12:00 UTC');
+        $dispatcher->tick();
+        $dispatcher->tick();
+        $run = SupervisionRun::sole();
+        $queue = app('queue')->connection('testbroker');
+        $work = fn () => $queue->pop('replenishment')->fire();
+        $work();
+        $work();
+        $first = SupervisionProduct::sole();
+        self::assertSame('A', $first->product_id);
+        self::assertSame(2, $first->evidence['affected_links']);
+        self::assertSame(['S','T','U'], array_column($first->evidence['links'],'supplier_id'));
+        $stale = $run->fresh()->token;
+        $queue->pop('replenishment')->delete();
+        CarbonImmutable::setTestNow('2026-11-26 12:16 UTC');
+        $dispatcher->tick();
+        app(SupervisionWorker::class)->handle($run->id, $stale);
+        self::assertSame(1, SupervisionProduct::count());
+        $work();
+        $work();
+        self::assertSame('completed', $run->fresh()->status);
+        self::assertSame(['missing_presentation'=>1,'configured'=>1], $run->fresh()->counts);
+        self::assertSame($first->evidence, $first->fresh()->evidence);
+        self::assertSame(2, SupervisionProduct::count());
+        self::assertSame(1, SupervisionRun::count());
+        self::assertSame(0, CommercialSalesRun::count());
+        $nextDue = $schedule->fresh()->next_due;
+        $manual = $dispatcher->manual($schedule->id, 2, 'gestor', (string)Str::uuid());
+        self::assertSame('queued', $manual->status);
+        self::assertSame($nextDue, $schedule->fresh()->next_due);
     }
 
     /** Distingue déficit probado, redondeo del motor, unidad incompatible e información insuficiente. @return void */
