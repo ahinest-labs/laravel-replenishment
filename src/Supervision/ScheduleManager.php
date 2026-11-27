@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Asisnet\Replenishment\Supervision;
 
 use Asisnet\Replenishment\Models\{ProductSupplier,ScheduleVersion,SupervisionSchedule};
-use Asisnet\Replenishment\Services\PersistenceConnection;
+use Asisnet\Replenishment\Services\{AdapterRegistry,PersistenceConnection};
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Validation\Factory;
 use InvalidArgumentException;
@@ -19,9 +19,10 @@ final class ScheduleManager
     /**
      * @param PersistenceConnection $own Persistencia propia.
      * @param Factory $validation Validación de Laravel.
+     * @param AdapterRegistry $sources Catálogo del consumidor para validar selecciones del Evento 3.
      * @param CommercialScope $commercial Alcance comercial del Evento 1.
      */
-    public function __construct(private PersistenceConnection $own, private Factory $validation, private CommercialScope $commercial)
+    public function __construct(private PersistenceConnection $own, private Factory $validation, private CommercialScope $commercial, private AdapterRegistry $sources)
     {
     }
 
@@ -48,6 +49,10 @@ final class ScheduleManager
                 $input['planning_options'] = $previous['planning_options'];
             }
         }
+        if (($input['event_type'] ?? null) === 'missing_supplier_link' && !array_key_exists('history_months', $input)) {
+            $previous = $id === null ? null : ScheduleVersion::where('schedule_id', $id)->where('version', $version)->first()?->configuration;
+            $input['history_months'] = $previous['history_months'] ?? MissingSupplierLink::DEFAULT_HISTORY_MONTHS;
+        }
         $rules = [
             'name' => 'required|string|max:160','description' => 'nullable|string|max:3000',
             'event_type' => 'required|in:'.implode(',', self::TYPES),'frequency' => 'required|in:daily,weekly,monthly',
@@ -58,6 +63,7 @@ final class ScheduleManager
             'scope' => 'required|in:all,selected','products' => 'array|required_if:scope,selected|prohibited_if:scope,all|max:10000',
             'products.*' => 'required|string|max:100|distinct:strict','suppliers' => 'array|max:1000|prohibited_if:event_type,missing_supplier_link',
             'suppliers.*' => 'required|string|max:100|distinct:strict','policy_id' => 'nullable|integer|min:1|prohibited_unless:event_type,replenishment_needed',
+            'history_months' => 'sometimes|required|prohibited_unless:event_type,missing_supplier_link|integer|between:6,12',
             'planning_options' => 'sometimes|array:allow_heuristic,assume_no_incoming,safety_units,safety_unit|prohibited_unless:event_type,replenishment_needed',
             'planning_options.allow_heuristic' => 'sometimes|boolean',
             'planning_options.assume_no_incoming' => 'sometimes|boolean',
@@ -70,6 +76,9 @@ final class ScheduleManager
             throw new InvalidArgumentException('Revise los campos de la programación: '.implode(', ', array_keys($validator->failed())).'.');
         }
         $config = $validator->validated();
+        if (isset($config['history_months'])) {
+            $config['history_months'] = (int)$config['history_months'];
+        }
         foreach (['products','suppliers','recipients'] as $key) {
             $config[$key] = array_values($config[$key] ?? []);
         }
@@ -93,6 +102,17 @@ final class ScheduleManager
                 if (array_diff($codes, (clone $links)->whereIn('product_id', $codes)->distinct()->pluck('product_id')->all())) {
                     throw new InvalidArgumentException('La selección contiene productos sin vínculos activos en este ámbito.');
                 }
+            }
+        }
+        if ($config['event_type'] === 'missing_supplier_link' && $config['scope'] === 'selected') {
+            $missing = array_fill_keys($config['products'], true);
+            foreach ($this->sources->resolve('supplier_evidence')->codePages($config['products']) as $page) {
+                foreach ($page as $code) {
+                    unset($missing[$code]);
+                }
+            }
+            if ($missing) {
+                throw new InvalidArgumentException('La selección contiene códigos ausentes del maestro de productos.');
             }
         }
         if ($config['starts_on'] && $config['ends_on'] && $config['starts_on'] > $config['ends_on']) {
@@ -137,7 +157,11 @@ final class ScheduleManager
      */
     public function configuration(SupervisionSchedule $schedule): array
     {
-        return ScheduleVersion::where('schedule_id', $schedule->id)->where('version', $schedule->version)->firstOrFail()->configuration;
+        $config = ScheduleVersion::where('schedule_id', $schedule->id)->where('version', $schedule->version)->firstOrFail()->configuration;
+        if ($config['event_type'] === 'missing_supplier_link') {
+            $config['history_months'] ??= MissingSupplierLink::DEFAULT_HISTORY_MONTHS;
+        }
+        return $config;
     }
 
     /**

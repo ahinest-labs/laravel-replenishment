@@ -77,7 +77,7 @@ final class SupervisionTest extends TestCase
      */
     private function config(): array
     {
-        return ['name' => 'Mañana','frequency' => 'daily','time' => '08:00','scope' => 'selected','products' => ['0001','A-2'],
+        return ['name' => 'Mañana','frequency' => 'daily','time' => '08:00','scope' => 'all','products' => [],
             'event_type' => 'missing_supplier_link','recipients' => ['uno@example.test','dos@example.test']];
     }
 
@@ -166,7 +166,7 @@ final class SupervisionTest extends TestCase
         $manager->transition($s->id, 2, 'paused', 'gestor');
         $manager->transition($s->id, 3, 'archived', 'gestor');
         self::assertSame(4, ScheduleVersion::count());
-        self::assertSame(['0001','A-2'], ScheduleVersion::firstOrFail()->configuration['products']);
+        self::assertSame([], ScheduleVersion::firstOrFail()->configuration['products']);
         self::assertSame(2, $manual->fresh()->version);
         self::assertFalse(app('db')->connection('other')->getSchemaBuilder()->hasTable('replenishment_supervision_runs'));
         app(PackageMigrator::class)->run(true);
@@ -367,6 +367,8 @@ final class SupervisionTest extends TestCase
         $manager = app(ScheduleManager::class);
         $config = $this->config();
         $config['event_type'] = 'replenishment_needed';
+        $config['scope'] = 'selected';
+        $config['products'] = ['0001','A-2'];
         $config['suppliers'] = ['S'];
         $config['policy_id'] = $policy->id;
         $config['planning_options'] = ['allow_heuristic' => false, 'assume_no_incoming' => false, 'safety_units' => null];
@@ -693,6 +695,123 @@ final class SupervisionTest extends TestCase
         self::assertSame('not_needed', $item['classification']);
     }
 
+    /** Comprueba el valor por defecto, el rango entero y la conservación de versiones históricas.
+     * @return void */
+    public function testSupplierLinkHistoryMonthsConfiguration(): void
+    {
+        $manager = app(ScheduleManager::class);
+        $schedule = $manager->save($this->config(), 'gestor');
+        self::assertSame(6, ScheduleVersion::sole()->configuration['history_months']);
+        foreach (range(6,12) as $months) {
+            $schedule = $manager->save($this->config() + ['history_months'=>$months], 'gestor', $schedule->id, $schedule->version);
+            self::assertSame($months, $manager->configuration($schedule)['history_months']);
+        }
+        foreach ([5,13,'6.5','invalido',null] as $invalid) {
+            try {
+                $manager->save($this->config() + ['history_months'=>$invalid], 'gestor');
+                self::fail('Se aceptó un período inválido.');
+            } catch (\InvalidArgumentException $e) {
+                self::assertStringContainsString('history_months', $e->getMessage());
+            }
+        }
+        $legacy = SupervisionSchedule::create(['name'=>'Anterior','event_type'=>'missing_supplier_link','created_by'=>'gestor','status'=>'paused','version'=>1]);
+        $old = ScheduleVersion::create(['schedule_id'=>$legacy->id,'version'=>1,'actor_id'=>'gestor','configuration'=>$this->config()]);
+        self::assertSame(6, $manager->configuration($legacy)['history_months']);
+        self::assertSame($this->config(), $old->fresh()->configuration);
+        self::assertSame(1, $legacy->fresh()->version);
+    }
+
+    /** Evalúa con seis meses una versión antigua y descarta observaciones pendientes sin período verificable.
+     * @return void */
+    public function testSupplierLinkHistoryLegacyFrozenDay(): void
+    {
+        $source = $this->createMock(\Asisnet\Replenishment\Contracts\ProductSupplierEvidenceSource::class);
+        $source->expects(self::once())->method('evidence')->with(['B'], '2024-02-29', '2024-09-01')
+            ->willReturn(['B'=>['suppliers'=>[], 'diagnostics'=>[]]]);
+        config(['replenishment.adapters.supplier_evidence'=>$source::class]);
+        $this->app->instance($source::class,$source);
+        $checkpoint = ['codes'=>['A','B'],'after'=>'A','continuation'=>['position'=>1, 'buffer'=>['B'=>['suppliers'=>[], 'diagnostics'=>['anterior']]]]];
+        $detector = app(\Asisnet\Replenishment\Supervision\MissingSupplierLink::class);
+        $result = $detector->next($this->config(), $checkpoint, 'gestor', CarbonImmutable::parse('2024-08-31', 'America/Caracas'), fn () => null);
+        self::assertSame([], $result['evidence']['diagnostics']);
+        self::assertSame(['history_months'=>6,'from'=>'2024-02-29','until_exclusive'=>'2024-09-01'], $result['evidence']['history_period']);
+    }
+
+    /** Recorre el catálogo congelado, clasifica parejas y recupera un fallo del ERP sin perder el cursor.
+     * @return void */
+    public function testMissingSupplierLinkPairsAndRecovery(): void
+    {
+        $catalog = array_map(fn ($n) => sprintf('%03d',$n), range(1,11));
+        $source = $this->createMock(\Asisnet\Replenishment\Contracts\ProductSupplierEvidenceSource::class);
+        $source->method('codePages')->willReturnCallback(function ($selected) use (&$catalog) {
+            self::assertSame(0, app('db')->connection('own')->transactionLevel());
+            return array_chunk($selected === null ? $catalog : array_values(array_intersect($selected,$catalog)), 4);
+        });
+        $reads = [];
+        $source->method('evidence')->willReturnCallback(function ($codes, $from, $until) use (&$reads) {
+            self::assertSame('2026-02-26', $from);
+            self::assertSame('2026-11-27', $until);
+            self::assertSame(0, app('db')->connection('own')->transactionLevel());
+            $reads[] = $codes;
+            if (count($reads) === 2) {
+                throw new \RuntimeException('ERP interrumpido.');
+            }
+            $items = [];
+            foreach ($codes as $code) {
+                $docs = [['kind'=>'order','document'=>'800','number'=>'00000001','date'=>'2026-09-02']];
+                $supplier = ['id'=>'S','name'=>'Proveedor','from_master'=>$code!=='004','documents'=>in_array($code,['003','004'],true)?$docs:[]];
+                $items[$code] = ['product_name'=>$code, 'master_supplier'=>$supplier['from_master']?'S':null,
+                    'suppliers'=>$code==='005'?[]:[$supplier], 'diagnostics'=>$code==='005'?[['reason'=>'unverified_supplier']]:[]];
+            }
+            return $items;
+        });
+        config(['replenishment.adapters.supplier_evidence'=>$source::class]);
+        $this->app->instance($source::class,$source);
+        $this->app->forgetInstance(ExecutorRegistry::class);
+        ProductSupplier::create(['product_id'=>'001','supplier_id'=>'OTRO']);
+        ProductSupplier::create(['product_id'=>'002','supplier_id'=>'S','active'=>false]);
+        ProductSupplier::create(['product_id'=>'003','supplier_id'=>'S']);
+        $manager = app(ScheduleManager::class);
+        $schedule = $manager->save($this->config() + ['history_months'=>9],'gestor');
+        $manager->transition($schedule->id,1,'active','gestor');
+        CarbonImmutable::setTestNow('2026-11-26 12:00 UTC');
+        $dispatcher = app(SupervisionDispatcher::class);
+        $dispatcher->tick();
+        $dispatcher->tick();
+        $run = SupervisionRun::sole();
+        $queue = app('queue')->connection('testbroker');
+        $work = fn () => $queue->pop('replenishment')->fire();
+        $work();
+        $catalog[] = '001-A';
+        $old = $run->fresh()->token;
+        foreach (range(1,10) as $i) {
+            $work();
+        }
+        $work();
+        self::assertSame(10, SupervisionProduct::count());
+        self::assertNull($run->fresh()->counts);
+        self::assertNotEmpty($run->fresh()->errors);
+        $manager->save($this->config() + ['history_months'=>12], 'gestor', $schedule->id, 2);
+        CarbonImmutable::setTestNow('2026-11-27 01:00 UTC');
+        $dispatcher->tick();
+        app(SupervisionWorker::class)->handle($run->id,$old);
+        $work();
+        $work();
+        self::assertSame(['missing_supplier_link'=>9,'linked'=>1,'insufficient_data'=>1],$run->fresh()->counts);
+        self::assertSame([10,1,1],array_map('count',$reads));
+        self::assertSame(['011'],$reads[2]);
+        $items = SupervisionProduct::all()->keyBy('product_id');
+        self::assertCount(11,$items);
+        self::assertSame(['history_months'=>9,'from'=>'2026-02-26','until_exclusive'=>'2026-11-27'], $items['011']->evidence['history_period']);
+        self::assertFalse($items->has('001-A'));
+        self::assertSame('missing_link',$items['001']->evidence['suppliers'][0]['link_status']);
+        self::assertSame('inactive_link',$items['002']->evidence['suppliers'][0]['link_status']);
+        self::assertSame('both',$items['003']->evidence['suppliers'][0]['origin']);
+        self::assertSame('history',$items['004']->evidence['suppliers'][0]['origin']);
+        self::assertSame(1, SupervisionRun::count());
+        self::assertContains('001-A',app(ExecutorRegistry::class)->get('missing_supplier_link')->prepare($this->config())['codes']);
+    }
+
     /** Comprueba las causas específicas en los datos propios, incluso ante valores históricos dañados. @return void */
     public function testMissingPresentationReasons(): void
     {
@@ -756,7 +875,7 @@ final class SupervisionTest extends TestCase
             }
         }
         $manager = app(ScheduleManager::class);
-        $config = array_replace($this->config(), ['event_type'=>'missing_presentation','products'=>['A','B'],'suppliers'=>['S','T','U']]);
+        $config = array_replace($this->config(), ['event_type'=>'missing_presentation','scope'=>'selected','products'=>['A','B'],'suppliers'=>['S','T','U']]);
         $schedule = $manager->save($config, 'autor');
         $schedule = $manager->transition($schedule->id, 1, 'active', 'autor');
         $dispatcher = app(SupervisionDispatcher::class);

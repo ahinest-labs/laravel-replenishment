@@ -155,8 +155,11 @@ final class SupervisionWorker
                 $counts = SupervisionProduct::where('run_id', $run->id)->groupBy('classification')
                     ->selectRaw('classification, COUNT(*) AS total')->pluck('total', 'classification');
                 $totals = [];
-                $categories = $config['event_type'] === 'missing_presentation'
-                    ? ['missing_presentation', 'configured'] : ['needed','not_needed','insufficient_data'];
+                $categories = match ($config['event_type']) {
+                    'missing_presentation' => ['missing_presentation', 'configured'],
+                    'missing_supplier_link' => ['missing_supplier_link', 'linked', 'insufficient_data'],
+                    default => ['needed','not_needed','insufficient_data'],
+                };
                 foreach ($categories as $key) {
                     $totals[$key] = (int)($counts[$key] ?? 0);
                 }
@@ -168,6 +171,10 @@ final class SupervisionWorker
                 return null;
             }
             if ($item !== null) {
+                if (isset($item['continuation'])) {
+                    $progress['context']['continuation'] = $item['continuation'];
+                    unset($item['continuation']);
+                }
                 SupervisionProduct::create(['run_id' => $run->id] + $item);
                 unset($progress['context']['statistics']);
                 $progress['context']['after'] = $item['product_id'];

@@ -37,7 +37,7 @@ El Scheduler confirma la reserva antes de enviar el mensaje. La ocurrencia progr
 
 Una reserva de trabajo vence a los tres minutos. La recuperación conserva la auditoría. Los ejecutores de un solo paso interrumpidos quedan fallidos. Los eventos de reposición y presentación pueden retomar un bloque pendiente con un nuevo token.
 
-El evento de vínculo de proveedor continúa en `not_implemented`. El Scheduler conserva la primera ocurrencia sin detector y omite las siguientes de esa versión hasta que exista un ejecutor.
+El Scheduler conserva la primera ocurrencia sin detector y omite las siguientes de esa versión hasta que exista un ejecutor.
 
 ## Evento 1 · Necesidades de reposición
 
@@ -56,6 +56,16 @@ El resultado y el cursor se confirman juntos. Una interrupción sólo permite re
 `missing_presentation` revisa la configuración comercial propia. Elija todos los proveedores vinculados o agregue varios mediante el buscador. La selección específica permite buscar códigos y marcarlos entre páginas, incluidos los que todavía carecen de presentación. Este evento sólo necesita el alcance y el calendario habituales.
 
 Cada entrega examina un producto con vínculos activos dentro del límite de vínculos fijado al iniciar. La última revisión por unidad determina la vigencia. La regla de compra del paquete decide si existe una única presentación válida. Una incidencia en cualquier proveedor sitúa el producto en **Sin presentación válida**. El informe conserva las revisiones observadas, los valores originales, las unidades y los motivos por proveedor. **Todos los productos** incluye también los configurados correctamente. El detalle permite copiar la evidencia en JSON. Las descripciones se consultan por página al visualizar el informe y pueden haber cambiado desde la ejecución.
+
+## Evento 3 · Proveedores identificados sin vínculo activo
+
+El selector busca por código o descripción en el maestro de productos, incluidos los productos sin vínculos. «Todos los productos del ERP» congela los códigos exactos al preparar la ejecución. El selector busca por código o descripción en el maestro de productos, incluidos los productos sin vínculos. «Todos los productos del ERP» recorre el catálogo mediante paginación por clave `producto`, en bloques de hasta 200 registros, sin `HOLDLOCK` ni transacciones prolongadas. Al iniciar el recorrido se fija la clave máxima observada como límite superior. Esto evita incorporar productos posteriores con códigos mayores, aunque no constituye una instantánea transaccional frente a inserciones concurrentes con códigos intermedios. Los códigos recopilados se conservan para la ejecución y el siguiente análisis vuelve a consultar el catálogo. El siguiente análisis vuelve a leer el catálogo.
+
+En OrbisNET se observa `I00001.provecompr`. Para la historia se contrastan líneas positivas de `C02091` con el encabezado único de `C02092` por documento y número, fecha y proveedor. Las recepciones positivas ENT de `I00017` requieren encabezado único compatible en `I00018` y definición documental en `I00055`. Cuando el encabezado indica una orden, se verifica la referencia con el producto, el proveedor y la fecha de la orden. Una recepción documentada sin referencia identifica a su proveedor por su propio encabezado. Se verifica cada auxiliar en `C01004` como proveedor tipo P. Cada versión del Evento 3 permite elegir entre 6 y 12 meses de compras. Las versiones anteriores sin ese campo utilizan 6 meses. El intervalo empieza al restar esos meses al día operativo congelado (si ese día no existe en el mes inicial, se usa su último día) y termina al concluir el día operativo. Cada producto conserva los meses y los límites utilizados en su evidencia. El proveedor actual del maestro se consulta siempre. Una orden anterior al intervalo puede verificar la referencia de una recepción del período, sin contarse como compra del período.
+
+Se leen hasta diez productos por bloque y hasta doscientas líneas por consulta documental. Cada confirmación conserva el resultado individual, el cursor y la evidencia pendiente del bloque. Un fallo de origen conserva lo confirmado y queda sujeto a la recuperación habitual. El catálogo queda fijo; la evidencia comercial se observa al leer cada bloque y los vínculos se contrastan por producto.
+
+El informe agrupa las parejas inexistentes o inactivas por producto. El origen histórico identifica candidatos para revisión comercial. Las identidades dudosas quedan en diagnósticos, incluso dentro de una alerta que tiene otra pareja comprobada. «Todos los productos» y la evidencia JSON conservan también los casos correctamente vinculados. El tamaño y el tiempo de lectura dependen del catálogo y de los documentos realmente existentes.
 
 ## Entrega 7.4.2-A
 

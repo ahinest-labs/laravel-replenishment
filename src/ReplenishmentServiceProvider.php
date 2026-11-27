@@ -27,6 +27,9 @@ final class ReplenishmentServiceProvider extends ServiceProvider
         $this->app->singleton(\Asisnet\Replenishment\Supervision\ExecutorRegistry::class, function ($app) {
             $registry = new \Asisnet\Replenishment\Supervision\ExecutorRegistry();
             $registry->register('missing_presentation', $app->make(\Asisnet\Replenishment\Supervision\MissingPresentation::class));
+            if (config('replenishment.adapters.supplier_evidence')) {
+                $registry->register('missing_supplier_link', $app->make(\Asisnet\Replenishment\Supervision\MissingSupplierLink::class));
+            }
             if (config('replenishment.supervision_location')) {
                 $registry->register('replenishment_needed', $app->make(\Asisnet\Replenishment\Supervision\ReplenishmentNeeded::class));
             }

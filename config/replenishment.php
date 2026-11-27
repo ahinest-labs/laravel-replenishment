@@ -60,6 +60,7 @@ return [
 
     // Cada adaptador es una clase del consumidor; null significa integración pendiente.
     'adapters' => [
+        'supplier_evidence' => null,
         'inventory_parameters' => null,
         'product_costs' => null,
         'products' => null,
