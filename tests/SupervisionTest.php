@@ -737,6 +737,171 @@ final class SupervisionTest extends TestCase
         self::assertSame(['history_months'=>6,'from'=>'2024-02-29','until_exclusive'=>'2024-09-01'], $result['evidence']['history_period']);
     }
 
+    /** Comprueba límites y preservación de comparaciones congeladas al deshabilitar las nuevas.
+     * @return void */
+    public function testProductExclusionRulesAndVersioning(): void
+    {
+        $manager = app(ScheduleManager::class);
+        $config = $this->config();
+        $rules = [['field'=>'producto','operator'=>'>','value'=>'001'],['field'=>'producto','operator'=>'<','value'=>'10']];
+        foreach ([$rules[0], $rules[1], ['field'=>'producto','operator'=>'IN','values'=>[]],
+            ['field'=>'otro','operator'=>'=','value'=>'x'], ['field'=>'producto','operator'=>'SQL','value'=>'x'],
+            ['field'=>'producto','operator'=>'LIKE','value'=>' '], ['field'=>'producto','operator'=>'LIKE','value'=>str_repeat('x',201)],
+            ['field'=>'producto','operator'=>'IN','values'=>[1]], ['field'=>'producto','operator'=>'=','value'=>'A','sql'=>'1=1']] as $invalid) {
+            try {
+                $manager->save($config + ['exclusions'=>[$invalid]], 'operador');
+                self::fail('Se aceptó una regla inválida.');
+            } catch (\InvalidArgumentException $e) {
+                self::assertNotEmpty($e->getMessage());
+            }
+        }
+        config(['replenishment.supervision_allow_product_comparison'=>true]);
+        try {
+            $manager->save($config + ['exclusions'=>[array_replace($rules[0], ['field'=>'descripcio'])]], 'operador');
+            self::fail('Se aceptó una comparación de descripción.');
+        } catch (\InvalidArgumentException $e) {
+            self::assertNotEmpty($e->getMessage());
+        }
+        $schedule = $manager->save($config + ['exclusions'=>$rules], 'operador');
+        config(['replenishment.supervision_allow_product_comparison'=>false]);
+        $kept = $manager->save($config + ['exclusions'=>$rules], 'operador', $schedule->id, 1);
+        self::assertSame($rules,$manager->configuration($kept)['exclusions']);
+        try {
+            $manager->save($config + ['exclusions'=>[array_replace($rules[0], ['value'=>'1'])]], 'operador', $schedule->id, 2);
+            self::fail('Se aceptó una comparación nueva con código numéricamente equivalente.');
+        } catch (\InvalidArgumentException $e) {
+            self::assertNotEmpty($e->getMessage());
+        }
+        $cleared = $manager->save($config + ['exclusions'=>[]], 'operador', $schedule->id, 2);
+        self::assertSame([], $manager->configuration($cleared)['exclusions']);
+        self::assertSame($rules, ScheduleVersion::where('schedule_id',$schedule->id)->where('version',1)->sole()->configuration['exclusions']);
+    }
+
+    /** Contrasta comodines Unicode, acentos, operadores exactos y orden textual sin depender del motor SQL.
+     * @return void */
+    public function testProductExclusionMatching(): void
+    {
+        $names = ['002'=>'ZZ[Á]','10'=>'yyRepuesto','2'=>'Pieza','0002'=>'zza','9'=>'Repuestó'];
+        $source = $this->createMock(\Asisnet\Replenishment\Contracts\ProductDescriptionSource::class);
+        $source->expects(self::once())->method('descriptions')->willReturn($names);
+        config(['replenishment.adapters.product_descriptions'=>$source::class]);
+        $this->app->instance($source::class,$source);
+        $rules = [
+            ['field'=>'descripcio','operator'=>'LIKE','value'=>'zz%'], ['field'=>'descripcio','operator'=>'LIKE','value'=>'yy%'],
+            ['field'=>'producto','operator'=>'=','value'=>'002'], ['field'=>'producto','operator'=>'IN','values'=>['002','10']],
+            ['field'=>'producto','operator'=>'>','value'=>'10'], ['field'=>'producto','operator'=>'<','value'=>'10'],
+            ['field'=>'descripcio','operator'=>'LIKE','value'=>'%[_]'], ['field'=>'descripcio','operator'=>'LIKE','value'=>'%repuesto%'],
+        ];
+        $expected = ['002'=>[0,2,3,5,6],'10'=>[1,3,7],'2'=>[4],'0002'=>[0,5],'9'=>[4]];
+        $page = array_map('strval',array_keys($names));
+        $checkpoint = [];
+        foreach ($page as $code) {
+            $item = app(\Asisnet\Replenishment\Supervision\ProductExclusions::class)->screen(['exclusions'=>$rules],$checkpoint,$code,$page,
+                fn () => self::fail('El producto debía quedar excluido.'));
+            self::assertSame(array_map(fn ($i) => $rules[$i], $expected[$code]), $item['evidence']['matched_rules']);
+            $checkpoint['continuation'] = $item['continuation'];
+        }
+    }
+
+    /** Recorre los tres detectores, con selección expresa, edición posterior y recuperación de una lectura incompleta.
+     * @return void */
+    public function testProductExclusionsAcrossEventsAndRecovery(): void
+    {
+        [,,$commercial,$manager,$dispatcher] = $this->salesSupervision();
+        $codes = ['0001','A-2'];
+        $rule = ['field'=>'descripcio','operator'=>'LIKE','value'=>'zz%'];
+        $calls = 0;
+        $names = $this->createMock(\Asisnet\Replenishment\Contracts\ProductDescriptionSource::class);
+        $names->method('descriptions')->willReturnCallback(function ($page) use (&$calls,$codes) {
+            self::assertSame(0, app('db')->connection('own')->transactionLevel());
+            self::assertSame($codes, $page);
+            $calls++;
+            return ['0001'=>'Artículo normal','A-2'=>$calls === 1 ? null : 'ZZ especial'];
+        });
+        $history = $this->createMock(\Asisnet\Replenishment\Contracts\ProductSupplierEvidenceSource::class);
+        $history->method('codePages')->willReturn([$codes]);
+        $history->expects(self::once())->method('evidence')->with(['0001'], self::anything(), self::anything())
+            ->willReturn(['0001'=>['suppliers'=>[],'diagnostics'=>[['reason'=>'no_identified_supplier']]]]);
+        foreach (['product_descriptions'=>$names,'supplier_evidence'=>$history] as $key=>$source) {
+            config(['replenishment.adapters.'.$key=>$source::class]);
+            $this->app->instance($source::class,$source);
+        }
+        $this->app->forgetInstance(ExecutorRegistry::class);
+        $dispatcher = app(SupervisionDispatcher::class);
+        $queue = app('queue')->connection('testbroker');
+        $work = fn () => $queue->pop('replenishment')->fire();
+        foreach (['replenishment_needed'=>'needed','missing_presentation'=>'configured','missing_supplier_link'=>'insufficient_data'] as $event=>$normal) {
+            $config = $event === 'replenishment_needed' ? $commercial : array_replace($this->config(), ['event_type'=>$event,'scope'=>'selected','products'=>$codes]);
+            $schedule = $manager->save($config + ['exclusions'=>[$rule]], 'gestor');
+            $run = $dispatcher->manual($schedule->id, 1, 'gestor', (string)Str::uuid());
+            $work();
+            $manager->save($config + ['exclusions'=>[]], 'gestor', $schedule->id, 1);
+            $stale = $run->fresh()->token;
+            $work();
+            if ($event === 'replenishment_needed') {
+                self::assertSame(0, SupervisionProduct::where('run_id',$run->id)->count());
+                self::assertStringContainsString('descripción', $run->fresh()->errors[0]['message']);
+                $dispatcher->tick();
+                $work();
+            }
+            app(SupervisionWorker::class)->handle($run->id, $stale);
+            $work();
+            $work();
+            self::assertSame('completed', $run->fresh()->status);
+            self::assertSame(1, $run->fresh()->counts['excluded']);
+            self::assertSame(1, $run->fresh()->counts[$normal]);
+            $products = SupervisionProduct::where('run_id',$run->id)->get()->keyBy('product_id');
+            self::assertCount(2, $products);
+            self::assertSame($normal,$products['0001']->classification);
+            self::assertSame('excluded',$products['A-2']->classification);
+            $evidence = $products['A-2']->evidence;
+            self::assertSame([$rule],$evidence['matched_rules']);
+            self::assertSame('ZZ especial',$evidence['product_name']);
+            self::assertSame(1,$evidence['schedule_version']);
+            self::assertSame($schedule->id,$evidence['schedule_id']);
+        }
+        self::assertSame(['0001'], $this->salesReads);
+        self::assertSame(4, $calls);
+    }
+
+    /** Comprueba bloques enteros excluidos y mixtos en el catálogo, sin precargar compras de los excluidos.
+     * @return void */
+    public function testProductExclusionCatalogBlocks(): void
+    {
+        $codes = array_map(fn ($i) => sprintf('%03d',$i),range(1,23));
+        $allowed = ['012','020','021'];
+        $names = $this->createMock(\Asisnet\Replenishment\Contracts\ProductDescriptionSource::class);
+        $lookups = [];
+        $names->method('descriptions')->willReturnCallback(function ($page) use (&$lookups,$allowed) {
+            $lookups[] = $page;
+            return array_combine($page,array_map(fn ($code) => in_array($code,$allowed,true) ? 'Normal' : 'ZZ', $page));
+        });
+        $source = $this->createMock(\Asisnet\Replenishment\Contracts\ProductSupplierEvidenceSource::class);
+        $source->method('codePages')->willReturn([$codes]);
+        $purchases = [];
+        $source->method('evidence')->willReturnCallback(function ($page) use (&$purchases) {
+            $purchases[] = $page;
+            return array_fill_keys($page,['suppliers'=>[], 'diagnostics'=>[]]);
+        });
+        foreach (['product_descriptions'=>$names,'supplier_evidence'=>$source] as $key=>$adapter) {
+            config(['replenishment.adapters.'.$key=>$adapter::class]);
+            $this->app->instance($adapter::class,$adapter);
+        }
+        $detector = app(\Asisnet\Replenishment\Supervision\MissingSupplierLink::class);
+        $config = $this->config() + ['exclusions'=>[['field'=>'descripcio','operator'=>'LIKE','value'=>'zz%']]];
+        $cursor = $detector->prepare($config);
+        $seen = [];
+        while ($row = $detector->next($config,$cursor,'gestor',CarbonImmutable::now(),fn () => null)) {
+            $cursor['after'] = $row['product_id'];
+            $cursor['continuation'] = $row['continuation'];
+            $seen[] = $row['product_id'];
+            self::assertSame(in_array($row['product_id'],$allowed,true) ? 'insufficient_data' : 'excluded', $row['classification']);
+        }
+        self::assertSame($codes,$seen);
+        self::assertSame(array_chunk($codes,10),$lookups);
+        self::assertSame([['012','020'],['021']],$purchases);
+    }
+
     /** Recorre el catálogo congelado, clasifica parejas y recupera un fallo del ERP sin perder el cursor.
      * @return void */
     public function testMissingSupplierLinkPairsAndRecovery(): void

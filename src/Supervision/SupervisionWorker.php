@@ -175,6 +175,11 @@ final class SupervisionWorker
                     $progress['context']['continuation'] = $item['continuation'];
                     unset($item['continuation']);
                 }
+                if (isset($item['evidence']['matched_rules'])) {
+                    $item['evidence']['schedule_id'] = $run->schedule_id;
+                    $item['evidence']['schedule_version'] = $run->version;
+                    $item['evidence']['operating_day'] = $progress['operating_day'];
+                }
                 SupervisionProduct::create(['run_id' => $run->id] + $item);
                 unset($progress['context']['statistics']);
                 $progress['context']['after'] = $item['product_id'];

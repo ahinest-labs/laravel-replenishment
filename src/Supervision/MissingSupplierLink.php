@@ -16,8 +16,8 @@ final class MissingSupplierLink implements ProductSupervisionExecutor
     /** Meses aplicables a las versiones anteriores que carecen de período explícito. */
     public const DEFAULT_HISTORY_MONTHS = 6;
 
-    /** @param AdapterRegistry $sources Fuentes de lectura configuradas por la instalación. */
-    public function __construct(private AdapterRegistry $sources) {}
+    /** @param AdapterRegistry $sources Fuentes de lectura configuradas por la instalación. @param ProductExclusions $exclusions Evaluación previa del maestro. */
+    public function __construct(private AdapterRegistry $sources, private ProductExclusions $exclusions) {}
 
     /** Congela identidades, incluidas las seleccionadas que hayan desaparecido desde la configuración.
      * @param array $configuration Ámbito y selección de la versión. @return array Universo, límite y posición inicial. */
@@ -51,14 +51,25 @@ final class MissingSupplierLink implements ProductSupervisionExecutor
         if ($code === null) {
             return null;
         }
+        $page = array_slice($codes, $position, ProductExclusions::PAGE_SIZE);
+        $continuation = ['position'=>$position + 1, 'buffer'=>$checkpoint['continuation']['buffer'] ?? []];
+        return $this->exclusions->screen($configuration, $checkpoint, $code, $page,
+            fn ($allowed) => $this->observe($configuration, $code, $allowed, $continuation, $day), $continuation);
+    }
+
+    /** Lee evidencia histórica sólo para las identidades del bloque autorizadas por las exclusiones.
+     * @param array $configuration Versión congelada. @param string $code Producto actual. @param array $batch Códigos autorizados.
+     * @param array $continuation Posición siguiente y evidencia pendiente. @param CarbonImmutable $day Día operativo.
+     * @return array Resultado individual y avance. @throws RuntimeException Ante una respuesta incompleta. */
+    private function observe(array $configuration, string $code, array $batch, array $continuation, CarbonImmutable $day): array
+    {
         $months = $configuration['history_months'] ?? self::DEFAULT_HISTORY_MONTHS;
         $from = $day->subMonthsNoOverflow($months)->toDateString();
         $until = $day->addDay()->toDateString();
         $period = ['history_months'=>$months, 'from'=>$from, 'until_exclusive'=>$until];
-        $buffer = $checkpoint['continuation']['buffer'] ?? [];
+        $buffer = $continuation['buffer'];
         // Una observación pendiente anterior al ajuste debe leerse con la ventana de la versión.
         if (($buffer[$code]['history_period'] ?? null) !== $period) {
-            $batch = array_slice($codes, $position, 10);
             $buffer = $this->sources->resolve('supplier_evidence')->evidence($batch, $from, $until);
             if (count($buffer) !== count($batch)) {
                 throw new RuntimeException('La respuesta del ERP no coincide con el conjunto de productos solicitado.');
@@ -87,6 +98,6 @@ final class MissingSupplierLink implements ProductSupervisionExecutor
         $classification = $missing ? 'missing_supplier_link' : ($observation['suppliers'] && !$observation['diagnostics'] ? 'linked' : 'insufficient_data');
         return ['product_id'=>$code, 'classification'=>$classification,
             'evidence'=>$observation + ['product_id'=>$code,'operating_day'=>$day->toDateString(),'affected_pairs'=>$missing],
-            'continuation'=>['position'=>$position + 1,'buffer'=>$buffer]];
+            'continuation'=>['position'=>$continuation['position'],'buffer'=>$buffer]];
     }
 }

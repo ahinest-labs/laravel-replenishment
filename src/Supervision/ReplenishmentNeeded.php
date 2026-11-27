@@ -18,8 +18,8 @@ final class ReplenishmentNeeded implements ProductSupervisionExecutor
     /** Recibe los servicios de lectura del consumidor y el motor común de políticas.
      * @param AdapterRegistry $sources Contratos ERP. @param AvailabilityQuery $availability Disponibilidad normalizada.
      * @param PolicyDrivenPlanningService $planner Planificador sin publicación de propuestas. @param GenerationStatistics $statistics Preparación comercial compartida.
-     * @param CommercialScope $commercial Selección y maestros vigentes. */
-    public function __construct(private AdapterRegistry $sources, private AvailabilityQuery $availability, private PolicyDrivenPlanningService $planner, private GenerationStatistics $statistics, private CommercialScope $commercial)
+     * @param CommercialScope $commercial Selección y maestros vigentes. @param ProductExclusions $exclusions Evaluación previa del maestro. */
+    public function __construct(private AdapterRegistry $sources, private AvailabilityQuery $availability, private PolicyDrivenPlanningService $planner, private GenerationStatistics $statistics, private CommercialScope $commercial, private ProductExclusions $exclusions)
     {
     }
 
@@ -46,7 +46,6 @@ final class ReplenishmentNeeded implements ProductSupervisionExecutor
      * @throws \Throwable Ante fallos técnicos de los orígenes de lectura. */
     public function next(array $configuration, array $checkpoint, string $actor, CarbonImmutable $today, callable $confirmStatistics): ?array
     {
-        $candidates = ProductSupplier::purchaseCandidates()->useWritePdo();
         if (isset($checkpoint['upper_id'])) {
             // Las ejecuciones anteriores conservan el orden de la base, su límite de vínculos y su cursor.
             [$supplier] = $this->commercial->resolve($configuration);
@@ -59,13 +58,29 @@ final class ReplenishmentNeeded implements ProductSupervisionExecutor
                 $links->where('product_id', '>', $checkpoint['after']);
             }
             $code = $links->orderBy('product_id')->value('product_id');
-            $candidates->where('id', '<=', $checkpoint['upper_id']);
+            $page = [$code];
         } else {
             $supplier = $checkpoint['supplier'];
-            $code = $this->nextCode($checkpoint['codes'], $checkpoint['after']);
+            $page = $this->upcoming($checkpoint['codes'], $checkpoint['after']);
+            $code = $page[0] ?? null;
         }
         if ($code === null) {
             return null;
+        }
+        return $this->exclusions->screen($configuration, $checkpoint, $code, $page,
+            fn () => $this->observe($configuration, $checkpoint, $supplier, $code, $actor, $today, $confirmStatistics));
+    }
+
+    /** Analiza el candidato autorizado mediante los servicios comerciales existentes.
+     * @param array $configuration Versión congelada. @param array $checkpoint Ámbito y avance.
+     * @param string $supplier Proveedor. @param string $code Producto. @param string $actor Solicitante.
+     * @param CarbonImmutable $today Día operativo. @param callable $confirmStatistics Confirmación bajo reserva.
+     * @return array Clasificación y evidencia individual. @throws \Throwable Ante un fallo del origen. */
+    private function observe(array $configuration, array $checkpoint, string $supplier, string $code, string $actor, CarbonImmutable $today, callable $confirmStatistics): array
+    {
+        $candidates = ProductSupplier::purchaseCandidates()->useWritePdo();
+        if (isset($checkpoint['upper_id'])) {
+            $candidates->where('id', '<=', $checkpoint['upper_id']);
         }
         $relation = $candidates->where('supplier_id', $supplier)->where('product_id', $code)->first();
         $revision = $relation?->purchasePresentationId();
@@ -158,8 +173,8 @@ final class ReplenishmentNeeded implements ProductSupervisionExecutor
 
     /** Avanza tras el último código confirmado en el conjunto ordenado al inicio.
      * @param array $codes Códigos exactos. @param string|null $after Cursor confirmado.
-     * @return string|null Siguiente identidad o fin del recorrido. */
-    private function nextCode(array $codes, ?string $after): ?string
+     * @return string[] Bloque a partir de la siguiente identidad. */
+    private function upcoming(array $codes, ?string $after): array
     {
         $low = 0;
         $high = count($codes);
@@ -171,7 +186,7 @@ final class ReplenishmentNeeded implements ProductSupervisionExecutor
                 $high = $mid;
             }
         }
-        return $codes[$low] ?? null;
+        return array_slice($codes, $low, ProductExclusions::PAGE_SIZE);
     }
 
     /** Distingue señales positivas, negativas y desconocidas usando magnitudes exactas del motor.

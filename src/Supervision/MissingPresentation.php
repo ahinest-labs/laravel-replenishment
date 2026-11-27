@@ -11,6 +11,9 @@ use Carbon\CarbonImmutable;
 /** Examina la configuración propia por producto y conserva la evidencia de cada proveedor supervisado. */
 final class MissingPresentation implements ProductSupervisionExecutor
 {
+    /** @param ProductExclusions $exclusions Evaluación previa de las reglas de la versión. */
+    public function __construct(private ProductExclusions $exclusions) {}
+
     /** Fija el límite de los vínculos al inicio para que las altas posteriores esperen a otra ejecución.
      * @param array $configuration Versión que contiene proveedores y selección opcionales.
      * @return array Límite de identidad y cursor inicial. */
@@ -42,28 +45,44 @@ final class MissingPresentation implements ProductSupervisionExecutor
                 $selected = array_fill_keys($codes, true);
             }
         }
-        foreach ($products->lazyById($selected === null ? 1 : 100, 'product_id') as $product) {
-            $code = $product->product_id;
-            if ($selected !== null && !isset($selected[$code])) {
-                continue;
+        $size = empty($configuration['exclusions']) ? 1 : ProductExclusions::PAGE_SIZE;
+        $candidates = $products->lazyById($selected === null ? $size : 100, 'product_id')->pluck('product_id');
+        if ($selected !== null) {
+            $candidates = $candidates->filter(fn ($code) => isset($selected[$code]));
+        }
+        foreach ($candidates->chunk($size) as $chunk) {
+            $page = $chunk->values()->all();
+            foreach ($page as $i => $code) {
+                $item = $this->exclusions->screen($configuration, $checkpoint, $code, array_slice($page, $i),
+                    fn () => $this->observe($links, $code, $day));
+                if ($item !== null) {
+                    return $item;
+                }
             }
-            $relations = (clone $links)->where('product_id', $code)->orderBy('supplier_id')->orderBy('id')
-                ->with(['presentations' => function ($rows) {
-                    $table = $rows->getRelated()->getTable();
-                    $current = SupplierPresentation::query()->currentCommercial()->select('id');
-                    $rows->latestCommercialRevision()->leftJoinSub($current, 'current_revision', $table.'.id', '=', 'current_revision.id')
-                        ->select($table.'.*', 'current_revision.id as current_id')->with('purchaseUnit')
-                        ->orderBy($table.'.purchase_unit_id')->orderBy($table.'.id');
-                }])->get();
-            if ($relations->isEmpty()) {
-                continue;
-            }
-            $rows = $relations->map(fn ($relation) => $this->inspect($relation))->all();
-            $affected = count(array_filter($rows, fn ($row) => $row['purchase_presentation_id'] === null));
-            return ['product_id' => $code, 'classification' => $affected ? 'missing_presentation' : 'configured',
-                'evidence' => ['operating_day' => $day->toDateString(), 'affected_links' => $affected, 'links' => $rows]];
         }
         return null;
+    }
+
+    /** Examina todos los vínculos vigentes del candidato autorizado.
+     * @param \Illuminate\Database\Eloquent\Builder $links Ámbito de vínculos. @param string $code Identidad.
+     * @param CarbonImmutable $day Día operativo. @return array|null Observación o ausencia de vínculos. */
+    private function observe(\Illuminate\Database\Eloquent\Builder $links, string $code, CarbonImmutable $day): ?array
+    {
+        $relations = (clone $links)->where('product_id', $code)->orderBy('supplier_id')->orderBy('id')
+            ->with(['presentations' => function ($rows) {
+                $table = $rows->getRelated()->getTable();
+                $current = SupplierPresentation::query()->currentCommercial()->select('id');
+                $rows->latestCommercialRevision()->leftJoinSub($current, 'current_revision', $table.'.id', '=', 'current_revision.id')
+                    ->select($table.'.*', 'current_revision.id as current_id')->with('purchaseUnit')
+                    ->orderBy($table.'.purchase_unit_id')->orderBy($table.'.id');
+            }])->get();
+        if ($relations->isEmpty()) {
+            return null;
+        }
+        $rows = $relations->map(fn ($relation) => $this->inspect($relation))->all();
+        $affected = count(array_filter($rows, fn ($row) => $row['purchase_presentation_id'] === null));
+        return ['product_id' => $code, 'classification' => $affected ? 'missing_presentation' : 'configured',
+            'evidence' => ['operating_day' => $day->toDateString(), 'affected_links' => $affected, 'links' => $rows]];
     }
 
     /** Describe una vinculación con los valores observados, incluidas revisiones inactivas o ilegibles.

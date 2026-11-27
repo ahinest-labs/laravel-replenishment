@@ -40,20 +40,22 @@ final class ScheduleManager
     {
         $input += ['timezone' => 'America/Caracas','products' => [],'suppliers' => [],'recipients' => [],
             'starts_on' => null,'ends_on' => null,'policy_id' => null,'description' => null,'weekday' => null,'monthday' => null];
+        // La versión consultada es inmutable. La cabecera se vuelve a comprobar bajo bloqueo al publicar.
+        $previous = $id === null ? [] : ScheduleVersion::query()->useWritePdo()
+            ->where('schedule_id', $id)->where('version', $version)->first()?->configuration ?? [];
         if ($id === null && ($input['event_type'] ?? null) === 'replenishment_needed' && is_array($input['planning_options'] ?? [])) {
             $input['planning_options'] = ($input['planning_options'] ?? []) + ['allow_heuristic' => true, 'assume_no_incoming' => true, 'safety_units' => '0'];
         }
         if ($id !== null && ($input['event_type'] ?? null) === 'replenishment_needed' && !array_key_exists('planning_options', $input)) {
-            $previous = ScheduleVersion::where('schedule_id', $id)->where('version', $version)->first()?->configuration;
             if (isset($previous['planning_options'])) {
                 $input['planning_options'] = $previous['planning_options'];
             }
         }
         if (($input['event_type'] ?? null) === 'missing_supplier_link' && !array_key_exists('history_months', $input)) {
-            $previous = $id === null ? null : ScheduleVersion::where('schedule_id', $id)->where('version', $version)->first()?->configuration;
             $input['history_months'] = $previous['history_months'] ?? MissingSupplierLink::DEFAULT_HISTORY_MONTHS;
         }
         $rules = [
+            'exclusions' => 'sometimes|array|max:20',
             'name' => 'required|string|max:160','description' => 'nullable|string|max:3000',
             'event_type' => 'required|in:'.implode(',', self::TYPES),'frequency' => 'required|in:daily,weekly,monthly',
             'time' => 'required|date_format:H:i','timezone' => 'required|timezone',
@@ -76,6 +78,10 @@ final class ScheduleManager
             throw new InvalidArgumentException('Revise los campos de la programación: '.implode(', ', array_keys($validator->failed())).'.');
         }
         $config = $validator->validated();
+        $priorRules = $previous['exclusions'] ?? [];
+        $config['exclusions'] = array_key_exists('exclusions', $config)
+            ? ProductExclusions::validate($config['exclusions'], $priorRules, config('replenishment.supervision_allow_product_comparison') === true)
+            : $priorRules;
         if (isset($config['history_months'])) {
             $config['history_months'] = (int)$config['history_months'];
         }
@@ -120,7 +126,6 @@ final class ScheduleManager
         }
         return $this->own->transaction(function () use ($id, $version, $actor, $config) {
             $schedule = $id === null ? new SupervisionSchedule(['created_by' => $actor,'status' => 'paused','version' => 0]) : $this->locked($id, $version);
-            $config['exclusions'] = $id === null ? [] : $this->configuration($schedule)['exclusions'];
             return $this->publish($schedule, $config, $actor);
         });
     }
@@ -161,6 +166,7 @@ final class ScheduleManager
         if ($config['event_type'] === 'missing_supplier_link') {
             $config['history_months'] ??= MissingSupplierLink::DEFAULT_HISTORY_MONTHS;
         }
+        $config['exclusions'] ??= [];
         return $config;
     }
 

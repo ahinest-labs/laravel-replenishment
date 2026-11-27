@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 return [
+    // Habilita comparaciones textuales de código al publicar reglas nuevas.
+    'supervision_allow_product_comparison' => env('REPLENISHMENT_SUPERVISION_ALLOW_PRODUCT_COMPARISON', false),
     // Destino lógico reconocido por los contratos de inventario del consumidor.
     'supervision_location' => env('REPLENISHMENT_SUPERVISION_LOCATION'),
     // Transporte asíncrono de supervisión; en su ausencia se consulta queue.default.
@@ -60,6 +62,7 @@ return [
 
     // Cada adaptador es una clase del consumidor; null significa integración pendiente.
     'adapters' => [
+        'product_descriptions' => null,
         'supplier_evidence' => null,
         'inventory_parameters' => null,
         'product_costs' => null,
