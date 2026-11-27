@@ -8,9 +8,9 @@ namespace Asisnet\Replenishment\Models;
 final class SupervisionRun extends ReplenishmentModel
 {
     protected $table = 'replenishment_supervision_runs';
-    protected $fillable = ['schedule_id','version','origin','occurrence','requested_by','status','planned_at','started_at','finished_at','duration_ms','deliveries','attempts','token','lease_until','error','checkpoint','errors','results','counts'];
-    protected $casts = ['version' => 'integer','planned_at' => 'integer','started_at' => 'integer','finished_at' => 'integer','duration_ms' => 'integer','deliveries' => 'integer','attempts' => 'integer','lease_until' => 'integer','checkpoint' => 'array','errors' => 'array','results' => 'array','counts' => 'array'];
-    protected array $fixedFields = ['schedule_id','version','origin','occurrence','requested_by','planned_at'];
+    protected $fillable = ['mail_requested','schedule_id','version','origin','occurrence','requested_by','status','planned_at','started_at','finished_at','duration_ms','deliveries','attempts','token','lease_until','error','checkpoint','errors','results','counts'];
+    protected $casts = ['mail_requested'=>'boolean','version' => 'integer','planned_at' => 'integer','started_at' => 'integer','finished_at' => 'integer','duration_ms' => 'integer','deliveries' => 'integer','attempts' => 'integer','lease_until' => 'integer','checkpoint' => 'array','errors' => 'array','results' => 'array','counts' => 'array'];
+    protected array $fixedFields = ['mail_requested','schedule_id','version','origin','occurrence','requested_by','planned_at'];
     protected $hidden = ['token', 'checkpoint'];
     /**
      * Añade la causa a la bitácora bajo el bloqueo de la ejecución, incluso si una entrega posterior tiene éxito.

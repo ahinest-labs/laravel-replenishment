@@ -20,6 +20,7 @@ final class DispatchSupervision extends Command
     public function handle(SupervisionDispatcher $dispatcher): int
     {
         $dispatcher->tick();
+        app(\Asisnet\Replenishment\Supervision\SupervisionMail::class)->dispatchDue();
         return self::SUCCESS;
     }
 }

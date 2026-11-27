@@ -60,7 +60,7 @@ El planificador consulta inventario, reservas, pendientes y plazos con los adapt
 
 Cada observación distingue existencia física agotada, disponible inferior al mínimo, disponible igual o inferior al punto de pedido y compra proyectada. Se comparan decimales exactos y umbrales en la unidad verificada. Para la proyección se conserva la necesidad del motor o, cuando falta seguridad, el déficit que el motor ya proyecta sin compra. Este último puede indicar necesidad sin cuantificar una compra. Las cantidades sugeridas proceden exclusivamente del redondeo del planificador. Una señal positiva puede coexistir con otras desconocidas.
 
-El resultado y el cursor se confirman juntos. Una interrupción sólo permite repetir el producto pendiente, hasta tres entregas por paso. Los totales se publican al alcanzar el final. El historial presenta las alertas comprobadas, con «cantidad por determinar» si falta la cantidad sugerida. Se consultan aparte los diagnósticos y el conjunto completo, en páginas de diez productos. Las ejecuciones abiertas muestran conteos parciales. La evidencia original puede copiarse íntegra en JSON. El día y la zona del planificador quedan fijados al iniciar el trabajo. Si cambia el día o la zona durante una entrega, la ejecución se detiene con causa explícita y conserva los productos ya confirmados. Una ejecución anterior al ajuste que ya había comenzado sin fijar el día requiere una nueva solicitud. Un producto especialmente lento aún puede agotar el tiempo del worker. No se generan propuestas, correos ni escrituras ERP.
+El resultado y el cursor se confirman juntos. Una interrupción sólo permite repetir el producto pendiente, hasta tres entregas por paso. Los totales se publican al alcanzar el final. El historial presenta las alertas comprobadas, con «cantidad por determinar» si falta la cantidad sugerida. Se consultan aparte los diagnósticos y el conjunto completo, en páginas de diez productos. Las ejecuciones abiertas muestran conteos parciales. La evidencia original puede copiarse íntegra en JSON. El día y la zona del planificador quedan fijados al iniciar el trabajo. Si cambia el día o la zona durante una entrega, la ejecución se detiene con causa explícita y conserva los productos ya confirmados. Una ejecución anterior al ajuste que ya había comenzado sin fijar el día requiere una nueva solicitud. Un producto especialmente lento aún puede agotar el tiempo del worker. El detector se limita al análisis. El envío posterior utiliza la cola de correo.
 
 ## Evento 2 · Productos vinculados sin presentación válida
 
@@ -92,15 +92,25 @@ En la generación, el comprador autoriza por separado la estimación histórica 
 
 Las cantidades del resumen se presentan con coma y hasta dos decimales, y las tasas comparativas con hasta cuatro. Una magnitud muy pequeña conserva una indicación de su signo. Los factores y las cantidades editables conservan todas las cifras significativas. Los importes mantienen su moneda declarada, los porcentajes su escala y los valores desconocidos su condición. La evidencia técnica conserva el valor de origen.
 
-## Diseño para etapas posteriores
+## Informes de correo e historial
 
-La supervisión será un flujo de consulta periódica separado de la generación manual. Cada programación identificará proveedor, política, selección congelada o universo dinámico de productos elegibles, frecuencia, día y hora locales, zona horaria, inicio, fin opcional, estado activo o pausado, destinatarios, condiciones de alerta e historial de ejecuciones. Cada ejecución conservará el universo resuelto, la revisión de política, el corte operativo y la evidencia consultada.
+La migración propia `000014` añade la decisión `mail_requested` a cada ejecución y crea `replenishment_supervision_notices`, con una fila única por ejecución y destinatario. Al desplegar, aplique la migración pendiente con la modalidad habitual de la instalación y reinicie los trabajadores. Las ejecuciones previas conservan el historial sin solicitar envíos retrospectivos.
 
-Laravel Scheduler detectará las programaciones vencidas y despachará trabajo en Laravel Queue. Un worker dedicado podrá procesar la cola con `php artisan queue:work --queue=replenishment`. Una clave por programación e instante previsto evitará duplicados, con bloqueo, cursor durable, bloques acotados y reintentos idempotentes. El historial asociará los resultados, las incidencias y el envío al identificador de ejecución.
+Las programaciones solicitan correo automáticamente. **Ejecutar ahora** muestra los destinatarios de la versión consultada y requiere confirmación. Su casilla de correo empieza desmarcada. La primera solicitud con un UUID fija la decisión. El cierre correcto confirma conjuntamente los conteos y las solicitudes de correo de la versión congelada, incluso cuando no hay incidencias. Un cierre fallido no crea envíos.
 
-Las condiciones previstas incluyen agotamiento observado, existencia bajo mínimo, punto de pedido y necesidad proyectada. Se distinguirán existencia, disponibilidad, fechas y cantidades desconocidas. Se reutilizarán los servicios de reposición y los transportes de correo del consumidor. Se prevé **un correo consolidado por programación y ejecución** con sus resultados y un enlace de revisión. La propuesta interna y su aprobación seguirán siendo decisiones humanas.
+El comando periódico existente recoge las notificaciones pendientes en su siguiente pasada. Mantenga activo el trabajador de análisis y ejecute otro proceso para la cola de correo, usando la misma conexión asíncrona configurada para la supervisión:
 
-Para el futuro entorno de desarrollo se prevé `REPLENISHMENT_ALERT_TEST_RECIPIENTS=edwinylil3@gmail.com`. Producción utilizará los destinatarios autorizados de cada programación. Esta etapa sólo documenta la variable.
+```shell
+php artisan queue:work --queue=replenishment-mail --timeout=120 --tries=1
+```
+
+Si la conexión de supervisión difiere de la predeterminada, añada su nombre después de `queue:work`. Configure `retry_after` o la visibilidad del transporte por encima de 120 segundos. El consumidor aporta `APP_URL` con su URL pública y el mailer SMTP habitual, sin redirección global de destinatarios. Se envía un mensaje individual a cada dirección congelada.
+
+La bandeja registra `pending` (pendiente de entrega), `sending` (reserva en preparación o transmisión), `sent` (aceptación por el transporte), `failed` (intentos previos agotados o mensaje explícitamente declinado) y `uncertain` (transmisión iniciada sin confirmación). El historial muestra el destinatario, estado, intentos, aceptación y último error público. Se admiten hasta tres reservas previas al envío. Una reserva de cola caduca a los 15 minutos y una de preparación o transmisión a los cinco. La conciliación de un resultado incierto requiere consultar el transporte; no hay reenvío automático. La aceptación no acredita la entrega a la bandeja del destinatario.
+
+El HTML lista hasta `replenishment.supervision_mail_product_limit` productos (30 por defecto), por primer proveedor afectado y código textual. El mensaje reduce el detalle cuando es largo e indica los productos adicionales. El enlace abre la ejecución completa, protegida por sesión y permiso de consulta. El informe web admite filtros literales por código, descripción y proveedor, combinables con la clasificación y la página. La búsqueda textual examina resultados por bloques en el servidor. Las nuevas observaciones guardan los rótulos disponibles; la consulta web puede completar nombres antiguos mediante el directorio actual. El correo utiliza exclusivamente datos persistidos y muestra los desconocidos como tales.
+
+En el Evento 1, gris identifica agotamiento físico, amarillo demanda descendente y verde demanda creciente. La prioridad es agotamiento, descenso, crecimiento y estado normal. Las etiquetas conservan señales simultáneas. El motor actual documenta la tendencia histórica; un pronóstico utilizable por sí solo no acredita un aumento futuro. El informe conserva la cantidad sugerida del planificador o indica «cantidad por determinar». Los otros eventos muestran causas comerciales sin colores de tendencia.
 
 ## Parámetros del maestro de inventario
 
@@ -108,4 +118,4 @@ Antes de incorporar `I00001.minimo`, `maximo`, `diasmin`, `diasmax`, `diasptoped
 
 En una entrega posterior, la revisión podrá comparar el valor leído con una sugerencia y registrar si el responsable conserva, acepta o personaliza el valor. Una eventual escritura requerirá un contrato de actualización separado, permiso específico, comprobación de la versión del maestro y auditoría de valores anterior y nuevo. Antes de definir fórmulas habrá que distinguir mínimos, máximos, punto de pedido y protección ya contabilizada. El máximo no acredita stock de seguridad.
 
-Esta entrega comprende interfaz y lecturas de proveedores. La verificación de semántica ERP, las escrituras autorizadas, las programaciones, los workers y el envío de correo quedan para fases posteriores.
+Esta entrega comprende interfaz y lecturas de proveedores. Las condiciones de escritura autorizada del maestro se documentan en su integración específica.

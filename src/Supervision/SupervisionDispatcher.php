@@ -53,16 +53,16 @@ final class SupervisionDispatcher
      * @param int $id Programación.
      * @param int $version Versión confirmada.
      * @param string $actor Usuario real.
-     * @param string $requestId UUID de la acción.
+     * @param string $requestId UUID de la acción. @param bool $sendMail Decisión de la primera solicitud.
      * @return SupervisionRun Ejecución nueva o preexistente.
      * @throws LogicException Ante reserva activa o edición concurrente.
      */
-    public function manual(int $id, int $version, string $actor, string $requestId): SupervisionRun
+    public function manual(int $id, int $version, string $actor, string $requestId, bool $sendMail = false): SupervisionRun
     {
         if (!Str::isUuid($requestId) || trim($actor) === '' || mb_strlen($actor) > 100) {
             throw new \InvalidArgumentException('La ejecución manual requiere usuario y UUID.');
         }
-        return $this->reserve($id, CarbonImmutable::now()->timestamp, $actor, strtolower($requestId), $version);
+        return $this->reserve($id, CarbonImmutable::now()->timestamp, $actor, strtolower($requestId), $version, $sendMail);
     }
 
     /**
@@ -71,16 +71,16 @@ final class SupervisionDispatcher
      * @param int $now Instante UTC.
      * @param string|null $actor Operador manual.
      * @param string|null $uuid Clave manual.
-     * @param int|null $version Versión manual esperada.
+     * @param int|null $version Versión manual esperada. @param bool $sendMail Envío manual autorizado.
      * @return SupervisionRun|null Resultado o null si otro proceso ya atendió el vencimiento.
      */
-    private function reserve(int $id, int $now, ?string $actor, ?string $uuid, ?int $version): ?SupervisionRun
+    private function reserve(int $id, int $now, ?string $actor, ?string $uuid, ?int $version, bool $sendMail = false): ?SupervisionRun
     {
         if ($this->own->connection()->transactionLevel() !== 0) {
             throw new LogicException('La reserva debe confirmarse antes de despachar.');
         }
         $dispatch = false;
-        $run = $this->own->transaction(function () use ($id, $now, $actor, $uuid, $version, &$dispatch) {
+        $run = $this->own->transaction(function () use ($id, $now, $actor, $uuid, $version, $sendMail, &$dispatch) {
             $schedule = SupervisionSchedule::lockForUpdate()->findOrFail($id);
             $scheduled = $actor === null;
             $due = $scheduled ? $schedule->next_due : $now;
@@ -116,7 +116,7 @@ final class SupervisionDispatcher
                 }
             }
             $run = new SupervisionRun(['schedule_id' => $id,'version' => $schedule->version,'occurrence' => $key,
-                'origin' => $scheduled ? 'scheduled' : 'manual','planned_at' => $due,'requested_by' => $actor,'attempts' => 0,'deliveries' => 0]);
+                'mail_requested' => $scheduled || $sendMail, 'origin' => $scheduled ? 'scheduled' : 'manual','planned_at' => $due,'requested_by' => $actor,'attempts' => 0,'deliveries' => 0]);
             if ($available) {
                 $this->lease($run, $now);
                 $dispatch = true;

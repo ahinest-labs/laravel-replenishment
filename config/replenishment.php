@@ -3,6 +3,9 @@
 declare(strict_types=1);
 
 return [
+    'supervision_mail_transport' => null,
+    'supervision_report_directory' => null,
+    'supervision_mail_product_limit' => 30,
     // Habilita comparaciones textuales de código al publicar reglas nuevas.
     'supervision_allow_product_comparison' => env('REPLENISHMENT_SUPERVISION_ALLOW_PRODUCT_COMPARISON', false),
     // Destino lógico reconocido por los contratos de inventario del consumidor.

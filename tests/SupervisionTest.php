@@ -902,6 +902,134 @@ final class SupervisionTest extends TestCase
         self::assertSame([['012','020'],['021']],$purchases);
     }
 
+    /** Comprueba la decisión inmutable, las entregas por destinatario y la pérdida de respuesta tras iniciar SMTP.
+     * @return void */
+    public function testSupervisionMailDecisionsAndDuplicateDelivery(): void
+    {
+        $detector = $this->detector();
+        $schedule = $this->active();
+        $dispatcher = app(SupervisionDispatcher::class);
+        $mail = app(\Asisnet\Replenishment\Supervision\SupervisionMail::class);
+        $notices = \Asisnet\Replenishment\Models\SupervisionNotice::class;
+        $queue = app('queue')->connection('testbroker');
+        $work = fn () => $queue->pop('replenishment')->fire();
+        $key = (string)Str::uuid();
+        $manual = $dispatcher->manual($schedule->id,2,'operador',$key);
+        self::assertFalse($manual->mail_requested);
+        self::assertFalse($dispatcher->manual($schedule->id,2,'operador',$key,true)->mail_requested);
+        $work();
+        self::assertSame(0,$notices::count());
+        $yes = $dispatcher->manual($schedule->id,2,'operador',(string)Str::uuid(),true);
+        self::assertTrue($yes->mail_requested);
+        self::assertSame($schedule->next_due,$schedule->fresh()->next_due);
+        $mail->dispatchDue();
+        self::assertNull($queue->pop('replenishment-mail'));
+        $work();
+        self::assertSame(2,$notices::where('run_id',$yes->id)->count());
+        CarbonImmutable::setTestNow('2026-11-26 12:00 UTC');
+        $dispatcher->tick();
+        $scheduled = SupervisionRun::where('origin','scheduled')->sole();
+        self::assertTrue($scheduled->mail_requested);
+        $config = array_replace($this->config(),['recipients'=>['nuevo@example.test']]);
+        app(ScheduleManager::class)->save($config,'gestor',$schedule->id,2);
+        self::assertSame(0,$notices::where('run_id',$scheduled->id)->count());
+        $work();
+        self::assertSame(['uno@example.test','dos@example.test'],$notices::where('run_id',$scheduled->id)->orderBy('id')->pluck('recipient')->all());
+        self::assertSame(2,$notices::where('run_id',$scheduled->id)->first()->version);
+        $calls = 0;
+        $adapter = $this->createMock(\Asisnet\Replenishment\Contracts\SupervisionMailTransport::class);
+        $adapter->method('prepare')->willReturnCallback(function ($notice) use ($mail,&$calls) {
+            self::assertSame(0,app('db')->connection('own')->transactionLevel());
+            return function () use ($mail,$notice,&$calls) {
+                self::assertSame(0,app('db')->connection('own')->transactionLevel());
+                self::assertSame('sending',$notice->fresh()->status);
+                self::assertNull($notice->fresh()->accepted_at);
+                $mail->deliver($notice->id,$notice->token);
+                $calls++;
+                if ($notice->recipient === 'dos@example.test') {
+                    throw new \RuntimeException('Secreto simulado del transporte');
+                }
+                return true;
+            };
+        });
+        config(['replenishment.supervision_mail_transport'=>$adapter::class]);
+        $this->app->instance($adapter::class,$adapter);
+        $mail->dispatchDue();
+        $mail->dispatchDue();
+        $first = $notices::orderBy('id')->first();
+        $token = $first->token;
+        foreach (range(1,4) as $i) {
+            $queue->pop('replenishment-mail')->fire();
+        }
+        $mail->deliver($first->id,$token);
+        CarbonImmutable::setTestNow(CarbonImmutable::now()->addHour());
+        $mail->dispatchDue();
+        self::assertNull($queue->pop('replenishment-mail'));
+        self::assertSame(4,$calls);
+        self::assertSame(2,$notices::where('status','sent')->whereNotNull('accepted_at')->count());
+        self::assertSame(2,$notices::where('status','uncertain')->whereNull('accepted_at')->count());
+        self::assertStringNotContainsString('Secreto',$notices::where('status','uncertain')->first()->last_error);
+        self::assertSame(3,$detector->calls);
+        self::assertSame('completed',$scheduled->fresh()->status);
+        $detector->fail = true;
+        $failed = $dispatcher->manual($schedule->id,3,'operador',(string)Str::uuid(),true);
+        $work();
+        self::assertSame('failed',$failed->fresh()->status);
+        self::assertSame(0,$notices::where('run_id',$failed->id)->count());
+    }
+
+    /** Un rechazo explícito del transporte queda fallido sin repetir la ejecución ni el mensaje.
+     * @return void */
+    public function testSupervisionMailExplicitRefusal(): void
+    {
+        $executor = $this->detector();
+        $schedule = $this->active();
+        $run = app(SupervisionDispatcher::class)->manual($schedule->id,2,'operador',(string)Str::uuid(),true);
+        $queue = app('queue')->connection('testbroker');
+        $queue->pop('replenishment')->fire();
+        $adapter = $this->createMock(\Asisnet\Replenishment\Contracts\SupervisionMailTransport::class);
+        $adapter->method('prepare')->willReturn(fn () => false);
+        $this->app->instance($adapter::class,$adapter);
+        config(['replenishment.supervision_mail_transport'=>$adapter::class]);
+        $mail = app(\Asisnet\Replenishment\Supervision\SupervisionMail::class);
+        $mail->dispatchDue();
+        $queue->pop('replenishment-mail')->fire();
+        $queue->pop('replenishment-mail')->fire();
+        $mail->dispatchDue();
+        self::assertSame(2,\Asisnet\Replenishment\Models\SupervisionNotice::where('status','failed')->whereNotNull('transport_at')->whereNull('accepted_at')->count());
+        self::assertNull($queue->pop('replenishment-mail'));
+        self::assertSame('completed',$run->fresh()->status);
+        self::assertSame(1,$executor->calls);
+    }
+
+    /** Verifica el límite previo a SMTP y la recuperación conservadora ante la caída del proceso durante la transmisión.
+     * @return void */
+    public function testSupervisionMailRetriesAndInterruptedTransport(): void
+    {
+        $this->detector();
+        $schedule = $this->active();
+        app(SupervisionDispatcher::class)->manual($schedule->id,2,'operador',(string)Str::uuid(),true);
+        $queue = app('queue')->connection('testbroker');
+        $queue->pop('replenishment')->fire();
+        $mail = app(\Asisnet\Replenishment\Supervision\SupervisionMail::class);
+        $model = \Asisnet\Replenishment\Models\SupervisionNotice::class;
+        $mail->dispatchDue();
+        $lost = $model::orderBy('id')->first();
+        $lost->fill(['transport_at'=>CarbonImmutable::now()->timestamp,'status'=>'sending'])->save();
+        $queue->pop('replenishment-mail')->delete();
+        $queue->pop('replenishment-mail')->fire();
+        foreach ([16,5] as $minutes) {
+            CarbonImmutable::setTestNow(CarbonImmutable::now()->addMinutes($minutes));
+            $mail->dispatchDue();
+            $queue->pop('replenishment-mail')->fire();
+        }
+        self::assertSame('uncertain',$lost->fresh()->status);
+        $failed = $model::where('status','failed')->sole();
+        self::assertSame(3,$failed->attempts);
+        self::assertNull($failed->transport_at);
+        self::assertNull($failed->accepted_at);
+    }
+
     /** Recorre el catálogo congelado, clasifica parejas y recupera un fallo del ERP sin perder el cursor.
      * @return void */
     public function testMissingSupplierLinkPairsAndRecovery(): void
@@ -1052,6 +1180,7 @@ final class SupervisionTest extends TestCase
         $work = fn () => $queue->pop('replenishment')->fire();
         $work();
         $work();
+        self::assertSame(0, \Asisnet\Replenishment\Models\SupervisionNotice::where('run_id',$run->id)->count());
         $first = SupervisionProduct::sole();
         self::assertSame('A', $first->product_id);
         self::assertSame(2, $first->evidence['affected_links']);
@@ -1065,6 +1194,7 @@ final class SupervisionTest extends TestCase
         $work();
         $work();
         self::assertSame('completed', $run->fresh()->status);
+        self::assertSame(2, \Asisnet\Replenishment\Models\SupervisionNotice::where('run_id',$run->id)->where('status','pending')->count());
         self::assertSame(['missing_presentation'=>1,'configured'=>1], $run->fresh()->counts);
         self::assertSame($first->evidence, $first->fresh()->evidence);
         self::assertSame(2, SupervisionProduct::count());

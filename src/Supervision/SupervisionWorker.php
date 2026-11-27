@@ -64,7 +64,7 @@ final class SupervisionWorker
         $outcome = $this->evaluate($claimed, $config);
         $duration = intdiv(hrtime(true) - $start, 1000000);
 
-        $this->own->transaction(function () use ($id, $token, $outcome, $duration) {
+        $this->own->transaction(function () use ($id, $token, $outcome, $duration, $config) {
             $run = SupervisionRun::lockForUpdate()->findOrFail($id);
             $now = CarbonImmutable::now()->timestamp;
             if ($run->status !== 'running' || $run->token !== $token || $run->lease_until <= $now) {
@@ -76,6 +76,7 @@ final class SupervisionWorker
             }
             $run->fill(['duration_ms' => $duration,'finished_at' => $now,
                 'lease_until' => null,'token' => null])->save();
+            app(SupervisionMail::class)->record($run,$config);
         });
     }
 
@@ -122,6 +123,11 @@ final class SupervisionWorker
             } else {
                 $item = $executor->next($config, $progress['context'], $claimed->requested_by ?? 'scheduler', $day,
                     fn (array $data) => $this->confirmStatistics($claimed, $data));
+                $directory = config('replenishment.supervision_report_directory');
+                if ($item !== null && $item['classification'] !== 'excluded' && is_string($directory)
+                    && is_a($directory, \Asisnet\Replenishment\Contracts\SupervisionReportDirectory::class, true)) {
+                    $item['evidence']['report_labels'] = app($directory)->labels([$item])[$item['product_id']];
+                }
             }
         } catch (\InvalidArgumentException $error) {
             $failure = $error->getMessage();
@@ -168,6 +174,7 @@ final class SupervisionWorker
                 }
                 $run->fill(['status' => 'completed', 'finished_at' => $now, 'token' => null, 'lease_until' => null,
                     'counts' => $totals, 'results' => ['products' => array_sum($totals)], 'error' => null])->save();
+                app(SupervisionMail::class)->record($run,$config);
                 return null;
             }
             if ($item !== null) {
