@@ -243,3 +243,13 @@
 
 - Una confirmación explícita puede abarcar varias revisiones aprobadas. Enviar hasta diez por solicitud y aplicar cada producto mediante el servicio de C.1, con transacción y auditoría individuales.
 - Fijar el último intento observado al confirmar. Una respuesta perdida o una recarga nunca autorizan reenvíos automáticos. Conservar las reglas de conciliación y reintento de C.1.
+
+## Infraestructura de supervisión (7.5-A)
+
+- Conservar versiones y ejecuciones en la conexión propia. Confirmar la reserva antes del despacho y validar el token al ejecutar o recuperar. La ejecución manual mantiene el calendario.
+- Usar Scheduler y una conexión de cola asíncrona con la cola `replenishment`. Sin ejecutor registrar `not_implemented`, conservar resultados desconocidos y suprimir despachos repetidos. Los detectores, el correo y la evaluación de exclusiones corresponden a una autorización posterior.
+
+## Supervisión de necesidades de reposición (7.5-B)
+
+- Procesar cada producto con la política y la ubicación de su ejecución. Comparar umbrales en la unidad observada y conservar la procedencia de toda proyección y cantidad sugerida.
+- Confirmar el resultado inmutable y el cursor del mismo run en una transacción corta, sólo con token vigente. Publicar totales al terminar. Las entregas manuales y programadas utilizan el mismo detector de lectura.

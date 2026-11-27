@@ -3,6 +3,10 @@
 declare(strict_types=1);
 
 return [
+    // Destino lógico reconocido por los contratos de inventario del consumidor.
+    'supervision_location' => env('REPLENISHMENT_SUPERVISION_LOCATION'),
+    // Transporte asíncrono de supervisión; en su ausencia se consulta queue.default.
+    'supervision_queue_connection' => env('REPLENISHMENT_QUEUE_CONNECTION'),
     // La publicación limita también los parámetros por sentencia según las columnas del detalle.
     'statistics_batch_size' => env('REPLENISHMENT_STATISTICS_BATCH_SIZE', 100),
     'performance_log' => env('REPLENISHMENT_PERFORMANCE_LOG', false),

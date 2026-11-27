@@ -1,5 +1,56 @@
 # Supervisión de inventario y propuestas manuales
 
+## Operación desde 7.5-A
+
+En **Configuración → Supervisión programada**, cree, filtre o edite calendarios independientes. Nacen pausados. **Archivar** conserva las versiones y ejecuciones y retira la programación del listado predeterminado. El filtro **Archivada** permite consultar esos registros. La sesión web requiere `replenishment.supervision_view` para consultar, y además `replenishment.supervision_manage` para administrar o `replenishment.supervision_run` para ejecutar manualmente. Asigne los permisos expresamente.
+
+La migración propia `2026_11_26_000012_create_supervision` utiliza `PersistenceConnection` y admite las dos modalidades de instalación existentes. Las tablas son:
+
+| Tabla | Responsabilidad |
+|---|---|
+| `replenishment_schedules` | Estado actual, creador, versión y siguiente vencimiento |
+| `replenishment_schedule_versions` | Fotografía inmutable, actor y fecha de cada alta, edición, pausa, activación o archivo |
+| `replenishment_supervision_runs` | Ocurrencia, versión, origen y operador, tiempos, entregas, intentos, errores, conteos y resultados |
+
+Cada versión conserva los destinatarios, el alcance, las hipótesis y la identidad del responsable. Las exclusiones quedan reservadas para una ampliación posterior. El Evento 1 requiere un proveedor del maestro con un vínculo activo y una política activa.
+
+**Calendario.** La hora corresponde a la zona elegida, por defecto `America/Caracas`. Inicio y vencimiento son fechas civiles inclusivas. Lunes es el día semanal 1. Los meses que carecen del día solicitado y las horas inexistentes al adelantar el reloj se omiten. Una hora repetida da lugar a una sola ocurrencia. Los instantes de ejecución se guardan en segundos UTC y la duración medida en milisegundos.
+
+Después de una parada se reserva una ocurrencia atrasada y se avanza al siguiente instante futuro. Si ya terminó la vigencia, se descarta el vencimiento. Las modificaciones recalculan el calendario. Cada ejecución reservada mantiene su versión anterior. **Ejecutar ahora** admite programaciones pausadas y mantiene la próxima fecha. Un mismo UUID manual devuelve el mismo registro.
+
+### Puesta en marcha en consult-web
+
+1. Instale la migración al desplegar, mediante la modalidad ya utilizada. Para el historial dedicado, el comando es `php artisan replenishment:migrate`. Registre y asigne los permisos.
+2. Configure una conexión de cola asíncrona existente, por ejemplo `REPLENISHMENT_QUEUE_CONNECTION=database`, y actualice la caché de configuración si corresponde. La tabla técnica `jobs` pertenece al consumidor y debe estar preparada en el transporte, separado del ERP. También se admiten Redis, Beanstalkd y SQS. Si se omite la variable, se usa `queue.default`; un transporte síncrono genera un error de despacho.
+3. Desde el directorio del consumidor, programe **cada minuto** el primer comando y mantenga el segundo bajo un gestor de procesos:
+
+   ```sh
+   php artisan schedule:run
+   php artisan queue:work database --queue=replenishment --tries=1 --timeout=60
+   ```
+
+   En Windows, configure el Programador de tareas con el ejecutable PHP, el argumento `artisan schedule:run` y el directorio de inicio de `consult-web`. Sustituya `database` en el worker por la conexión elegida. Configure `retry_after` o la visibilidad del transporte por encima del timeout del job. En plataformas sin PCNTL, el gestor de procesos debe poder terminar un worker atascado. El Kernel registra `replenishment:supervise` cada minuto.
+
+### Reservas y límites actuales
+
+El Scheduler confirma la reserva antes de enviar el mensaje. La ocurrencia programada es única por calendario e instante. El worker confirma el inicio, analiza fuera de la transacción y comprueba estado, token y vencimiento antes de publicar. Una entrega pendiente se puede renovar tras 15 minutos hasta un máximo de tres envíos. Cada renovación invalida el token anterior. La causa de los fallos se conserva aunque una entrega posterior tenga éxito.
+
+Una reserva de trabajo vence a los tres minutos. La recuperación conserva la auditoría. Los ejecutores de un solo paso interrumpidos quedan fallidos. El Evento 1 puede retomar un bloque pendiente con un nuevo token.
+
+Los eventos de presentación y vínculo de proveedor continúan en `not_implemented`. El Scheduler conserva la primera ocurrencia sin detector y omite las siguientes de esa versión hasta que exista un ejecutor.
+
+## Evento 1 · Necesidades de reposición
+
+`consult-web` registra `replenishment_needed` para su ubicación ERP configurada. La migración propia `000013` añade el cursor a la ejecución y la tabla `replenishment_supervision_products`, con un resultado inmutable por ejecución y código. Al desplegar, aplique la migración con la modalidad de instalación existente y reinicie los trabajadores de cola.
+
+El calendario y «Ejecutar ahora» usan el mismo detector. El formulario comparte con la generación manual el directorio de proveedores, las políticas activas y el selector de presentaciones comprables. «Todos los elegibles» resuelve los vínculos activos con una única presentación válida al comenzar cada ejecución. En «Selección específica» se conservan los códigos exactos elegidos por página o filtro. Cambiar de proveedor limpia la selección. Las selecciones de edición caducan tras dos horas y admiten hasta 10.000 productos. Antes de analizar cada código se verifica de nuevo su elegibilidad. Una baja queda registrada como exclusión, con su motivo.
+
+El planificador consulta inventario, reservas, pendientes y plazos con los adaptadores de lectura. Antes de planificar cada producto, supervisión solicita una actualización comercial desde el ERP para el intervalo que termina al inicio del día operativo fijado. La publicación y su referencia en la ejecución se confirman juntas. El cálculo y sus reintentos usan ese `sales_run_id`. Con la fuente heredada se conserva la métrica y la huella de la caché actualizada. Un corte que excluya todo el intervalo queda identificado como `outside_cutoff`. La falta de historia suficiente se conserva en la evidencia. Las programaciones nuevas permiten por defecto la heurística histórica y la simulación de cero entradas desconocidas, con seguridad manual explícita de cero. El cero sirve para cualquier unidad. Una seguridad positiva exige un único producto y su unidad base verificada. Se conservan las opciones y la procedencia de las entradas en la evidencia. Las versiones previas mantienen sus hipótesis. Si les falta proveedor o política, el responsable debe seleccionarlos antes de iniciar un nuevo análisis.
+
+Cada observación distingue existencia física agotada, disponible inferior al mínimo, disponible igual o inferior al punto de pedido y compra proyectada. Se comparan decimales exactos y umbrales en la unidad verificada. Para la proyección se conserva la necesidad del motor o, cuando falta seguridad, el déficit que el motor ya proyecta sin compra. Este último puede indicar necesidad sin cuantificar una compra. Las cantidades sugeridas proceden exclusivamente del redondeo del planificador. Una señal positiva puede coexistir con otras desconocidas.
+
+El resultado y el cursor se confirman juntos. Una interrupción sólo permite repetir el producto pendiente, hasta tres entregas por paso. Los totales se publican al alcanzar el final. El historial presenta las alertas comprobadas, con «cantidad por determinar» si falta la cantidad sugerida. Se consultan aparte los diagnósticos y el conjunto completo, en páginas de diez productos. Las ejecuciones abiertas muestran conteos parciales. La evidencia original puede copiarse íntegra en JSON. El día y la zona del planificador quedan fijados al iniciar el trabajo. Si cambia el día o la zona durante una entrega, la ejecución se detiene con causa explícita y conserva los productos ya confirmados. Una ejecución anterior al ajuste que ya había comenzado sin fijar el día requiere una nueva solicitud. Un producto especialmente lento aún puede agotar el tiempo del worker. No se generan propuestas, correos ni escrituras ERP.
+
 ## Entrega 7.4.2-A
 
 El comprador elige un proveedor vinculado, verifica su identidad y selecciona expresamente una política. La generación congela la selección y conserva la política, las hipótesis, los resultados y las decisiones de esa ejecución. Una nueva configuración se aplica a operaciones posteriores. La propuesta sigue requiriendo revisión y guardado explícitos.

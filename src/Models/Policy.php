@@ -50,6 +50,13 @@ final class Policy extends ReplenishmentModel
     /** @var array<string, int> Límites de texto portables entre los motores soportados. */
     protected array $stringLengths = ['name' => 150];
 
+    /** Lista las políticas vigentes para los selectores de planificación manual y programada.
+     * @param \Illuminate\Database\Eloquent\Builder $query Consulta propia. @return \Illuminate\Database\Eloquent\Builder Políticas por nombre. */
+    public function scopeAvailableForPlanning(\Illuminate\Database\Eloquent\Builder $query): \Illuminate\Database\Eloquent\Builder
+    {
+        return $query->where('active', true)->orderBy('name');
+    }
+
     /**
      * Aplica únicamente parámetros predeterminados configurados explícitamente.
      */

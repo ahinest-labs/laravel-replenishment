@@ -64,6 +64,14 @@ final class ProductSupplier extends ReplenishmentModel
         return $this->presentations()->currentCommercial();
     }
 
+    /** Preselecciona los vínculos con una sola revisión vigente antes de verificar sus parámetros.
+     * @param \Illuminate\Database\Eloquent\Builder $query Consulta de relaciones.
+     * @return \Illuminate\Database\Eloquent\Builder Candidatos con su unidad comercial. */
+    public function scopePurchaseCandidates(\Illuminate\Database\Eloquent\Builder $query): \Illuminate\Database\Eloquent\Builder
+    {
+        return $query->where('active', true)->has('currentPresentations', '=', 1)->with('currentPresentations.purchaseUnit');
+    }
+
     /**
      * Identifica la única revisión íntegra para preparar una compra.
      * @return int|null Identidad de revisión o ausencia si falta, es ambigua o tiene parámetros inválidos.

@@ -24,6 +24,13 @@ final class ReplenishmentServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../config/replenishment.php', 'replenishment');
         $this->app->scoped(\Asisnet\Replenishment\Services\PerformanceTrace::class);
+        $this->app->singleton(\Asisnet\Replenishment\Supervision\ExecutorRegistry::class, function ($app) {
+            $registry = new \Asisnet\Replenishment\Supervision\ExecutorRegistry();
+            if (config('replenishment.supervision_location')) {
+                $registry->register('replenishment_needed', $app->make(\Asisnet\Replenishment\Supervision\ReplenishmentNeeded::class));
+            }
+            return $registry;
+        });
         $this->app->singleton(AdapterRegistry::class);
         $this->app->singleton(PersistenceConnection::class);
     }
@@ -44,7 +51,7 @@ final class ReplenishmentServiceProvider extends ServiceProvider
 
             $this->publishes([__DIR__.'/../database/published' => database_path('migrations/replenishment')], 'replenishment-migrations');
             $this->publishes([__DIR__.'/../database/erp-published' => database_path('migrations/replenishment-erp')], 'replenishment-statistics-cutoff-migration');
-            $this->commands([StatusCommand::class, MigrateCommand::class]);
+            $this->commands([StatusCommand::class, MigrateCommand::class, \Asisnet\Replenishment\Commands\DispatchSupervision::class]);
         }
     }
 }

@@ -21,14 +21,14 @@ final class GenerationStatistics
         private ObservedDemandStore $legacyCache, private ObservedDemandQuery $legacySource, private PersistenceConnection $own) {}
 
     /** Conserva el contrato SaleSource y su caché diaria. Las versiones antiguas carecen de identificador de publicación comercial.
-     * @param ProposalGeneration $g Generación. @param ProposalGenerationItem $item Producto. @param DateTimeImmutable $from Inicio.
+     * @param string $location Ubicación. @param string $productId Producto. @param array|null $old Preparación del intento. @param DateTimeImmutable $from Inicio.
      * @param DateTimeImmutable $until Fin. @param array $base Ámbito. @param string $mode Intención. @param callable $checkpoint Reserva.
      * @return array Identidad de métrica y fecha cuando hubo reconstrucción. @throws GenerationFailure Ante cobertura incompleta. */
-    private function legacy(ProposalGeneration $g,ProposalGenerationItem $item,DateTimeImmutable $from,DateTimeImmutable $until,
+    private function legacy(string $location,string $productId,?array $old,DateTimeImmutable $from,DateTimeImmutable $until,
         array $base,string $mode,callable $checkpoint): array
     {
         $data=$base+['origin'=>'legacy','sales_run_id'=>null,'materialized_at'=>null,'statistics_version'=>ObservedDemandCalculator::VERSION];
-        $cached=$this->legacyCache->read($item->product_id,$g->location_id,$from,$until,$base['timezone']);
+        $cached=$this->legacyCache->read($productId,$location,$from,$until,$base['timezone']);
         $fingerprint=PlanningHistory::legacyFingerprint($cached);
         $complete=$cached->summary['observation_status']==='complete';
         foreach ($cached->days as $day) {
@@ -37,7 +37,6 @@ final class GenerationStatistics
                 break;
             }
         }
-        $old=$item->preparation;
         if ($complete && isset($old['legacy_metric_id']) && ($old['legacy_fingerprint'] ?? null)===$fingerprint) {
             $checkpoint($old);
             return $old;
@@ -49,7 +48,7 @@ final class GenerationStatistics
             $checkpoint($data);
             return $data;
         }
-        $read=$this->legacySource->analyze($item->product_id,$g->location_id,$from,$until);
+        $read=$this->legacySource->analyze($productId,$location,$from,$until);
         if ($read->summary['observation_status']!=='complete') {
             throw new GenerationFailure('incomplete_publication','El origen heredado no acredita todo el intervalo.',true);
         }
@@ -77,25 +76,36 @@ final class GenerationStatistics
     public function prepare(ProposalGeneration $generation, ProposalGenerationItem $item, DateTimeImmutable $until,
         string $mode, callable $checkpoint): array
     {
-        $from = $until->modify('-'.$generation->snapshot['policy']['analysis_days'].' days');
+        return $this->prepareProduct($item->product_id, $generation->location_id, (int)$generation->snapshot['policy']['analysis_days'],
+            $until, $mode, $item->preparation, $checkpoint);
+    }
+
+    /** Materializa o recupera la estadística del ámbito exacto antes de invocar el planificador.
+     * @param string $productId Producto. @param string $location Ubicación. @param int $days Ventana de política.
+     * @param DateTimeImmutable $until Corte civil exclusivo. @param string $mode Modalidad de preparación.
+     * @param array|null $old Preparación propia del intento. @param callable $checkpoint Vincula la publicación dentro del commit.
+     * @return array Procedencia y publicación o huella heredada. @throws GenerationFailure Ante una lectura incompatible. */
+    public function prepareProduct(string $productId, string $location, int $days, DateTimeImmutable $until,
+        string $mode, ?array $old, callable $checkpoint): array
+    {
+        $from = $until->modify('-'.$days.' days');
         $zone = $until->getTimezone()->getName();
         $base = ['mode'=>$mode,'requested_start'=>$from->format('Y-m-d'),'until'=>$until->format('Y-m-d'),'timezone'=>$zone,
             'planning_version'=>PolicyDrivenPlanningService::VERSION];
-        $product = $this->adapters->resolve('products')->find($item->product_id);
-        if ($product === null || $product->id !== $item->product_id) {
+        $product = $this->adapters->resolve('products')->find($productId);
+        if ($product === null || $product->id !== $productId) {
             throw new GenerationFailure('product_missing','El maestro actual no acredita la identidad del producto.');
         }
         if (trim($product->stockUnit) === '') {
             throw new GenerationFailure('unit_incompatible','La unidad de venta actual es desconocida.');
         }
         if (!$this->profiles->enabled()) {
-            return $this->legacy($generation,$item,$from,$until,$base + ['unit'=>$product->stockUnit],$mode,$checkpoint);
+            return $this->legacy($location,$productId,$old,$from,$until,$base + ['unit'=>$product->stockUnit],$mode,$checkpoint);
         }
-        $profile = $this->profiles->describe($product->id,$generation->location_id,$zone,$product->stockUnit,$product->statisticsCutoffDate);
+        $profile = $this->profiles->describe($product->id,$location,$zone,$product->stockUnit,$product->statisticsCutoffDate);
         $effective = $product->statisticsCutoffDate === null ? $from : max($from,(new DateTimeImmutable($product->statisticsCutoffDate,$until->getTimezone()))->modify('+1 day'));
         $base += ['profile_hash'=>CommercialProfile::hash($profile),'unit'=>$product->stockUnit,
             'effective_start'=>min($effective,$until)->format('Y-m-d'),'statistics_version'=>CommercialProfile::VERSION];
-        $old = $item->preparation;
         $previous = $old['sales_run_id'] ?? null;
         if ($effective < $until && ($mode !== 'force_refresh' || $previous !== null)) {
             $run = $this->store->compatibleRun($profile,$effective,$until,$product,runId:$previous);
@@ -112,7 +122,7 @@ final class GenerationStatistics
             return $data;
         }
         $data = [];
-        $this->store->materialize($product->id,$generation->location_id,$from,$until,$zone,
+        $this->store->materialize($product->id,$location,$from,$until,$zone,
             function (int $id, CommercialSalesData $publication) use ($checkpoint,$base,&$data): void {
                 if (CommercialProfile::hash($publication->profile) !== $base['profile_hash']) {
                     throw new GenerationFailure('profile_incompatible','El perfil cambió durante la preparación estadística.',true);

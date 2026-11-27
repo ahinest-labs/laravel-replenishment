@@ -90,3 +90,7 @@ Se añade generación durable por bloques, historia anual/mensual/semanal, decis
 ## Fase 7.4.1 — Dashboard analítico y operativo
 
 Consultas reutilizables de propuestas, generaciones, ventas materializadas y versiones de análisis, sin recálculo ni escrituras. [Arquitectura, indicadores, pruebas y limitaciones](docs/dashboard-741.md). La Fase 7.4.2 permanece fuera del alcance.
+
+## Supervisión programada
+
+El evento `replenishment_needed` supervisa necesidades por producto con la política elegida y conserva la evidencia en el historial de una única ejecución manual o programada. [Configuración del Scheduler y del worker, recuperación y disponibilidad de eventos](docs/supervision-programada.md).
